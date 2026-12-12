@@ -357,7 +357,9 @@ def write_result(out_dir, case, contract, deck_name, status, reason, slides,
         "evidence_map": "EVIDENCE_MAP.json", "evidence": "EVIDENCE_MAP.json",
         "slide_plan": "SLIDE_PLAN.json", "plan": "SLIDE_PLAN.json",
         "diff": "DIFF.md", "versions": "VERSIONS.json", "changes": "CHANGES.md",
-        "preview": preview, "notes": "SPEAKER_NOTES.md",
+        # a contract field of type "file" wants a path; the render *report* lives
+        # in result["preview"], not in artifacts
+        "preview": (preview or {}).get("pdf") or "", "notes": "SPEAKER_NOTES.md",
         "speaker_notes": "SPEAKER_NOTES.md", "report": "REPORT.md",
     }
     for key in (contract or {}):
@@ -371,8 +373,8 @@ def write_result(out_dir, case, contract, deck_name, status, reason, slides,
                        ("slide_plan", "SLIDE_PLAN.json"), ("diff", "DIFF.md"),
                        ("versions", "VERSIONS.json")):
         artifacts.setdefault(key, value)
-    if preview:
-        artifacts.setdefault("preview", preview)
+    if preview and preview.get("pdf"):
+        artifacts.setdefault("preview", preview["pdf"])
 
     result = {
         "case_id": case.get("case_id") or os.path.basename(os.path.abspath(out_dir)),
