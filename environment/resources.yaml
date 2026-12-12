@@ -1,0 +1,50 @@
+# 运行时依赖、预算与资源清单
+#
+# 本题的正式案例由平台提供；以下只描述本 skill 自身需要什么、占多少。
+skill:
+  name: ppt-edit
+  entrypoints:
+    - "python3 main.py [input_dir] [output_dir] [work_dir]"
+    - "sh run.sh [input_dir] [output_dir] [work_dir]"
+  defaults: {input_dir: /input, output_dir: /app/output, work_dir: /app/work}
+  install: "把整个目录放到 /skills/weekly-skill 即可；无构建步骤、无包管理器"
+
+runtime:
+  python: ">=3.8"
+  stdlib_only: true
+  third_party: []
+  optional:
+    - name: libreoffice
+      why: "导出 PDF/PNG（export.py 会自己找 soffice/libreoffice）"
+      missing: "导出记为 unavailable，不伪造导出件"
+    - name: pdftoppm
+      why: "PDF 首页转 PNG 缩略图"
+      missing: "只给 PDF，不给 PNG"
+    - name: pypdf | PyPDF2 | pdftotext
+      why: "读 PDF 材料的文字层（依次降级，最后用内置流解析）"
+      missing: "PDF 文字可能读不全，证据相应记 unmatched"
+
+inputs:
+  deck: "*.pptx（起始稿/模板稿；任意子目录）"
+  contract: "case.json（case_id、output_contract、可选 max_slides/audience/minutes）"
+  instructions: "edit.json / edits.json / instructions.md / request.md / task.md"
+  materials: "paper.md / *.pdf / *.docx / *.csv / *.tsv / 图片；用来逐字核对页面文字"
+
+outputs:
+  contract_fields: [deck, evidence_map, slide_plan, diff, versions, status]
+  always: [deck.pptx, result.json, EVIDENCE_MAP.md, EVIDENCE_MAP.json, SLIDE_PLAN.json,
+           DIFF.md, VERSIONS.json, CHANGES.md, REPORT.md, SPEAKER_NOTES.md, CHECKS.json]
+  when_renderer: [deck.pdf, preview_slideNN.png]
+  versions: "versions/vN/deck.pptx（每轮一份，含 sha256）"
+
+limits:
+  skill_files: "26 个文本文件；最大单文件约 45KB；总计约 300KB（平台上限 50 个 / 500KB / 2MB）"
+  binaries_in_package: "无；deck.pptx 由 skill 运行时生成"
+  wall_clock: "本机单案例 < 5 秒（无渲染器）；含 soffice 导出约 10–20 秒"
+  network: "运行时不访问网络"
+  credentials: "包内不含任何账号、token 或 API Key"
+
+known_gaps:
+  - "没有 LibreOffice 的机器上不产出 PDF/PNG（明说，不做几何示意冒充）"
+  - "换受众/翻译这类需要重写措辞的指令不在机械层执行，交给 Agent 后用 --set-bullets 落盘"
+  - "PDF 材料若没有文字层，且 OCR 不在容器内，则证据只能记 unmatched"
