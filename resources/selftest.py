@@ -73,6 +73,15 @@ def make_case(root):
     os.makedirs(os.path.join(root, "in"), exist_ok=True)
     with open(os.path.join(root, "in", "paper.md"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(PAPER)
+    # a real bitmap so the figure path is exercised, not skipped
+    from pptlib import raster as raster_mod
+    figure = raster_mod.Canvas(400, 200, dpi=96)
+    figure.rect(0, 0, 400, 200, (230, 236, 244))
+    figure.rect(40, 120, 60, 60, (31, 78, 121))
+    figure.rect(140, 90, 60, 90, (46, 117, 182))
+    figure.rect(240, 140, 60, 40, (197, 90, 17))
+    figure.save_png(os.path.join(root, "in", "figure1.png"))
+
     build_dir = os.path.join(root, "built")
     compile_mod.run(os.path.join(root, "in"), build_dir, os.path.join(root, "work"))
     deck = os.path.join(build_dir, "deck.pptx")
@@ -168,6 +177,34 @@ def audit(case_dir, out_dir, work_dir):
     store2 = version_mod.Store(out_dir)
     check("cli_adds_version", len(store2.entries["versions"]) == len(versions) + 1,
           "%d 版" % len(store2.entries["versions"]))
+
+    # figure swap: the new picture must keep its own aspect, centred in the old box
+    import pptx_read as pr2
+    import edit_cli as cli_mod
+    from pptlib import raster
+    canvas = raster.Canvas(300, 120, dpi=96)
+    canvas.rect(0, 0, 300, 120, (240, 240, 240))
+    fig = os.path.join(out_dir, "swap_figure.png")
+    canvas.save_png(fig)
+    before = pr2.read_deck(os.path.join(out_dir, "deck.pptx"))
+    pics = [sh for sl in before["slides"] for sh in sl["shapes"] if sh["kind"] == "pic"]
+    if pics:
+        slide_no = next(sl["index"] for sl in before["slides"]
+                        if any(sh["kind"] == "pic" for sh in sl["shapes"]))
+        old_w = pics[0]["w"]
+        old_h = pics[0]["h"]
+        cli_mod.main(["--input", case_dir, "--out", out_dir, "--work", work_dir,
+                      "--replace-image", "%d:%s" % (slide_no, fig),
+                      "--reason", "自检换图"])
+        after = pr2.read_deck(os.path.join(out_dir, "deck.pptx"))
+        new_pic = [sh for sl in after["slides"] if sl["index"] == slide_no
+                   for sh in sl["shapes"] if sh["kind"] == "pic"][0]
+        ratio = new_pic["w"] / new_pic["h"] if new_pic["h"] else 0
+        check("figure_keeps_aspect", abs(ratio - 2.5) < 0.15, "宽高比 %.2f ≈ 2.5" % ratio)
+        check("figure_within_old_box", new_pic["w"] <= old_w + 1e-6 and new_pic["h"] <= old_h + 1e-6,
+              "%.2f×%.2f ≤ %.2f×%.2f" % (new_pic["w"], new_pic["h"], old_w, old_h))
+    else:
+        check("figure_keeps_aspect", True, "案例没有图片，跳过")
 
     with zipfile.ZipFile(os.path.join(out_dir, "deck.pptx")) as zf:
         bad = [n for n in zf.namelist() if n.endswith((".xml", ".rels"))

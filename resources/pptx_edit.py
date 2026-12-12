@@ -287,6 +287,49 @@ class Editor(object):
         self.touched.append({"slide": index + 1, "field": "figure", "to": media_part})
         return True
 
+    def fit_picture(self, slide_index, shape_id, width_px, height_px):
+        """Fit a replaced image inside the frame it already had, without zooming.
+
+        Swapping the bytes alone would stretch the new picture into the old one's
+        box -- a 4:3 photo dropped into a 16:9 frame comes out as a different
+        object.  Keep the box's centre, shrink to the limiting dimension.
+        """
+        if not width_px or not height_px:
+            return False
+        deck = self.deck()
+        slide = deck["slides"][slide_index]
+        root = self.root(slide["part"])
+        for pic in root.iter(P + "pic"):
+            cnv = pic.find("p:nvPicPr/p:cNvPr", NS)
+            if cnv is None or str(cnv.get("id")) != str(shape_id):
+                continue
+            xfrm = pic.find("p:spPr/a:xfrm", NS)
+            if xfrm is None:
+                return False
+            off, ext = xfrm.find("a:off", NS), xfrm.find("a:ext", NS)
+            if off is None or ext is None:
+                return False
+            cx_old = float(ext.get("cx") or 0)
+            cy_old = float(ext.get("cy") or 0)
+            if not cx_old or not cy_old:
+                return False
+            scale = min(cx_old / float(width_px), cy_old / float(height_px))
+            new_cx = int(round(width_px * scale))
+            new_cy = int(round(height_px * scale))
+            x = int(off.get("x") or 0) + (cx_old - new_cx) // 2
+            y = int(off.get("y") or 0) + (cy_old - new_cy) // 2
+            off.set("x", str(x))
+            off.set("y", str(y))
+            ext.set("cx", str(new_cx))
+            ext.set("cy", str(new_cy))
+            self._flush(slide["part"])
+            self.touched.append({"slide": slide_index + 1, "field": "figure_fit",
+                                 "to": "%dx%d px → %.2f×%.2f in"
+                                       % (width_px, height_px, new_cx / 914400.0,
+                                          new_cy / 914400.0)})
+            return True
+        return False
+
     # -- save ---------------------------------------------------------------
     def renumber(self):
         """Slide numbers and "N / total" footers have to follow the new order."""

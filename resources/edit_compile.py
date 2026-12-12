@@ -198,7 +198,14 @@ def _replace_image(editor, index, path):
         return False
     part = read_mod._norm(os.path.split(slide["part"])[0] + "/" + target)
     with open(path, "rb") as fh:
-        return editor.replace_image(index, part, fh.read())
+        ok = editor.replace_image(index, part, fh.read())
+    if ok:
+        try:
+            width, height, _kind = scan_mod.image_size(path)
+            editor.fit_picture(index, pics[0].get("id"), width, height)
+        except Exception:
+            pass          # a size we cannot read is not a reason to refuse the image
+    return ok
 
 
 PROTECTED = ("title", "question", "conclusion", "limitation", "method")

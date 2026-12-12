@@ -38,7 +38,7 @@ outputs:
   versions: "versions/vN/deck.pptx（每轮一份，含 sha256）"
 
 limits:
-  skill_files: "26 个文本文件；最大单文件约 45KB；总计约 300KB（平台上限 50 个 / 500KB / 2MB）"
+  skill_files: "35 个文本文件；最大单文件约 45KB；总计约 440KB（平台上限 50 个 / 500KB / 2MB）"
   binaries_in_package: "无；deck.pptx 由 skill 运行时生成"
   wall_clock: "本机单案例 < 5 秒（无渲染器）；含 soffice 导出约 10–20 秒"
   network: "运行时不访问网络"

@@ -7,7 +7,7 @@
 python3 main.py                                  # /input → /app/output（执行契约默认值）
 python3 main.py ./case ./out ./work              # 本地指定目录
 sh run.sh                                        # 同一件事的 POSIX sh 版
-python3 resources/selftest.py                    # 离线自查：合成案例 + 21 项断言
+python3 resources/selftest.py                    # 离线自查：合成案例 + 23 项断言
 ```
 
 入口退出码 0 表示 `/app/output/result.json` 已写出。执行镜像通常只有 `sh` 没有 `bash`，

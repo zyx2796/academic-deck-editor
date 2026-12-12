@@ -31,7 +31,7 @@
 
 ## 三、自检 `resources/selftest.py`
 
-**21/21 PASS**。断言覆盖（节选）：
+**23/23 PASS**。断言覆盖（节选）：
 
 | 断言 | 为什么要有它 |
 |---|---|
@@ -44,6 +44,8 @@
 | `cli_single_step_applied` + `cli_adds_version` | 单步命令确实改到页面，并新增一版 |
 | `xml_all_parses` | 包里每个 XML/rels 都可解析 |
 | `pkg_checks_clean` | 重开 deck 的结构校验 `errors=0` |
+| `figure_keeps_aspect` | 换图后宽高比保持（300×120 的图放进 16:9 图框后仍是 2.5） |
+| `figure_within_old_box` | 换图后不越出原图框 |
 
 ## 四、跑过的坑（都是真实修掉的，不是设想）
 
