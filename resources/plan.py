@@ -889,3 +889,86 @@ def _note_locator(slide):
         if source.get("locator"):
             return source["locator"]
     return ""
+
+
+# ------------------------------------------------------- starting-deck plan ----
+LIMIT_CUES = ("limit", "limitation", "caveat", "future work", "not tested",
+              "局限", "限制", "不足", "未来", "尚未")
+
+
+def from_outline(scan, labels):
+    """Plan a deck whose material is an existing deck, not a paper.
+
+    Template-adaptation cases often hand over the starting deck itself.  The
+    content is then already page-shaped: the job is to keep every page's claim
+    and figure while re-laying it out in the target template.  So the outline is
+    adopted page by page, roles are assigned by position (opening, question,
+    approach, evidence, limitation, close), and each page keeps a locator back to
+    the slide it came from -- "deck#slide5" is a citation a reviewer can open.
+    """
+    outline = scan.get("deck_outline") or {}
+    entries = outline.get("slides") or []
+    limits = constraints(scan, scan.get("task"))
+    slides, evidence, changes = [], [], []
+    if not entries:
+        return {"slides": [], "evidence": [], "uncertainty": [], "changes": [],
+                "limits": limits, "registry": {}, "document_title": ""}
+
+    total = len(entries)
+    for position, entry in enumerate(entries, 1):
+        if position == 1:
+            role = "title"
+        elif position == 2:
+            role = "question"
+        elif position == 3:
+            role = "approach"
+        elif position == total:
+            role = "conclusion"
+        elif position == total - 1 and any(
+                cue in (entry.get("title") or "").lower()
+                or any(cue in line.lower() for line in entry.get("bullets") or [])
+                for cue in LIMIT_CUES):
+            role = "limitation"
+        else:
+            role = "evidence"
+
+        title = (entry.get("title") or "").strip() or "（第 %d 页未写标题）" % position
+        locator = "deck#slide%d" % position
+        bullets = []
+        for line in (entry.get("bullets") or [])[:4]:
+            text = _bullet_text(line) if len(line) > 90 else line
+            bullets.append({"text": text, "size": tmpl.TYPE["body"], "level": 0,
+                            "source": {"locator": locator, "quote": line, "path": "deck"}})
+        figure = None
+        if entry.get("image"):
+            figure = {"id": "Figure %d" % position, "kind": "figure", "caption": "",
+                      "locator": locator, "images": [entry["image"]]}
+        slide = {"layout": ("title" if role == "title" else
+                            ("statement" if role == "conclusion" else "content")),
+                 "role": role, "title": title, "bullets": bullets,
+                 "figure_ref": figure, "caption": "", "footer": labels.get("footer", ""),
+                 "claim_locator": locator,
+                 "notes": entry.get("notes") or
+                          build_notes("", locator,
+                                      entries[position]["title"] if position < total else "")}
+        slides.append(slide)
+        evidence.append({"slide": position, "role": role, "claim": title,
+                         "claim_source": {"locator": locator, "quote": title,
+                                          "match": "deck"},
+                         "bullets": [{"text": b["text"], "locator": locator,
+                                      "quote": (b.get("source") or {}).get("quote", "")}
+                                     for b in bullets],
+                         "figures": ([{"id": figure["id"], "caption": "", "locator": locator,
+                                       "image": figure["images"][0]}] if figure else []),
+                         "notes_basis": "起始 deck 的既有文字；未回原文核对"})
+        changes.append({"slide": position, "action": "carried_from_deck",
+                        "detail": "沿用起始 deck 第 %d 页的主张与要点，只重排版式" % position,
+                        "text": title[:60]})
+
+    uncertainty = [{"kind": "source_is_deck",
+                    "detail": "输入没有论文正文，内容取自起始 deck（%s）；"
+                              "未逐句回原文核对，页码引用以 deck#slideN 记录"
+                              % outline.get("path", "")}]
+    return {"slides": slides, "evidence": evidence, "uncertainty": uncertainty,
+            "changes": changes, "limits": limits, "registry": {},
+            "document_title": slides[0]["title"] if slides else ""}

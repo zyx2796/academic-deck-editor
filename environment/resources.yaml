@@ -25,7 +25,8 @@ runtime:
       missing: "PDF 文字可能读不全，证据相应记 unmatched"
 
 inputs:
-  deck: "*.pptx（起始稿/模板稿；任意子目录）"
+  deck: "*.pptx（起始稿，或只有母版/版式的模板；任意子目录，排除输出目录）"
+  template_rule: "读出来的页数=0 或字数<200 → 当模板（mode=build，填它的版式）；否则当起始稿（mode=edit）"
   contract: "case.json（case_id、output_contract、可选 max_slides/audience/minutes）"
   instructions: "edit.json / edits.json / instructions.md / request.md / task.md"
   materials: "paper.md / *.pdf / *.docx / *.csv / *.tsv / 图片；用来逐字核对页面文字"
@@ -33,12 +34,15 @@ inputs:
 outputs:
   contract_fields: [deck, evidence_map, slide_plan, diff, versions, status]
   always: [deck.pptx, result.json, EVIDENCE_MAP.md, EVIDENCE_MAP.json, SLIDE_PLAN.json,
-           DIFF.md, VERSIONS.json, CHANGES.md, REPORT.md, SPEAKER_NOTES.md, CHECKS.json]
+           DIFF.md, VERSIONS.json, CHANGES.md, REPORT.md, SPEAKER_NOTES.md, CHECKS.json,
+           TEMPLATE_MAP.json]
+  when_template: [PAGE_AUDIT.json, FIT_LOG.md]
+  when_ab: [AB.md, AB.json]
   when_renderer: [deck.pdf, preview_slideNN.png]
   versions: "versions/vN/deck.pptx（每轮一份，含 sha256）"
 
 limits:
-  skill_files: "35 个文本文件；最大单文件约 45KB；总计约 440KB（平台上限 50 个 / 500KB / 2MB）"
+  skill_files: "39 个文本文件；最大单文件约 46KB；总计约 486KB（平台上限 50 个 / 500KB / 2MB）"
   binaries_in_package: "无；deck.pptx 由 skill 运行时生成"
   wall_clock: "本机单案例 < 5 秒（无渲染器）；含 soffice 导出约 10–20 秒"
   network: "运行时不访问网络"
@@ -46,5 +50,7 @@ limits:
 
 known_gaps:
   - "没有 LibreOffice 的机器上不产出 PDF/PNG（明说，不做几何示意冒充）"
+  - "模板里没有可用版式时退回避用常量（pptlib/tmpl.py），并在 LIMITS.md 写明" 
+  - "版式没有图片占位符时正文框按 55/45 分栏，图片框由正文框推算（deviations 有记录）"
   - "换受众/翻译这类需要重写措辞的指令不在机械层执行，交给 Agent 后用 --set-bullets 落盘"
   - "PDF 材料若没有文字层，且 OCR 不在容器内，则证据只能记 unmatched"

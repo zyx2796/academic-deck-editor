@@ -47,18 +47,29 @@ def run(input_dir, out_dir, work_dir):
     prepare(work_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    found = scan_mod.scan(input_dir)
+    found = scan_mod.scan(input_dir, work_dir)
     found["input"] = os.path.abspath(input_dir)
     registry = figs_mod.build_registry(found["blocks"], found["images"])
-    deck_plan = plan_mod.build(found, registry, LABELS)
+    if found.get("deck_outline") and not registry.get("entries"):
+        # no paper: the starting deck is the material
+        deck_plan = plan_mod.from_outline(found, LABELS)
+    else:
+        deck_plan = plan_mod.build(found, registry, LABELS)
 
-    deck_path, media_report, changes = build_mod.build_deck(deck_plan, found, out_dir,
-                                                            work_dir)
-    checks = validate_mod.validate(out_dir, deck_plan, found, {})
-    preview = build_mod.render_preview(deck_path, out_dir, deck_plan)
-    # a preview can only be judged after it exists, so the check runs again on
-    # the real paths rather than on an empty dict
-    checks = validate_mod.validate(out_dir, deck_plan, found, preview)
+    template = (found.get("template") or {}).get("abs") or ""
+    deck_path, media_report, changes, filled = build_mod.build_deck(
+        deck_plan, found, out_dir, work_dir, template=template,
+        footer=LABELS["footer"])
+    checks = validate_mod.validate(out_dir, deck_plan, found, {}, filled)
+    preview = build_mod.render_preview(deck_path, out_dir, deck_plan, filled)
+    # the page audit has to exist before it can be checked, and it quotes the
+    # checks, so it is written twice: once to be inspected, once with the final
+    # verdict after the preview exists
+    docs_mod.template_map(found, filled, deck_plan, out_dir)
+    docs_mod.page_audit(deck_plan, checks, preview, filled, out_dir)
+    docs_mod.fit_log(deck_plan, filled, out_dir)
+    checks = validate_mod.validate(out_dir, deck_plan, found, preview, filled)
+    docs_mod.page_audit(deck_plan, checks, preview, filled, out_dir)
 
     docs_mod.slide_plan(deck_plan, out_dir)
     docs_mod.evidence_map(deck_plan, out_dir)
@@ -69,7 +80,7 @@ def run(input_dir, out_dir, work_dir):
 
     result, result_path = build_mod.write_result(
         deck_plan, found, out_dir, deck_path, media_report, checks, preview,
-        {"mode": preview.get("mode")})
+        {"mode": preview.get("mode")}, filled)
     docs_mod.limits(deck_plan, found, checks, preview, out_dir)
 
     with open(os.path.join(work_dir, "plan.json"), "w", encoding="utf-8") as handle:

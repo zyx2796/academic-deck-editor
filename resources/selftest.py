@@ -96,6 +96,98 @@ def make_case(root):
     return target, deck
 
 
+def make_template_case(root):
+    """A case whose .pptx is a *template*: a master, layouts, no page to edit."""
+    from pptlib import ooxml
+    os.makedirs(root, exist_ok=True)
+    template = os.path.join(root, "venue-template.pptx")
+    ooxml.Deck(title="Venue template").write(template)
+    # a deliberately foreign theme: if the delivery still says Georgia, the theme
+    # was inherited from this file rather than approximated by our own constants
+    tmp = template + ".tmp"
+    with zipfile.ZipFile(template) as src, zipfile.ZipFile(tmp, "w",
+                                                          zipfile.ZIP_DEFLATED) as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "ppt/theme/theme1.xml":
+                text = data.decode("utf-8")
+                text = text.replace('typeface="Arial"', 'typeface="Georgia"')
+                text = text.replace('typeface="Microsoft YaHei"',
+                                    'typeface="Source Han Serif SC"')
+                data = text.encode("utf-8")
+            dst.writestr(name, data)
+    os.replace(tmp, template)
+    with open(os.path.join(root, "paper.md"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(PAPER)
+    with open(os.path.join(root, "case.json"), "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"case_id": "selftest-template", "max_slides": 10,
+                   "output_contract": {"deck": "file", "template_map": "file",
+                                       "page_audit": "file", "evidence_map": "file",
+                                       "speaker_notes": "file", "status": "string"}},
+                  fh, ensure_ascii=False, indent=1)
+    return template
+
+
+def audit_template(case_dir, out_dir, work_dir):
+    """A template is not a deck: it has to be filled, and its parts must survive."""
+    verdicts = []
+
+    def check(name, ok, detail=""):
+        verdicts.append({"name": name, "ok": bool(ok), "detail": str(detail)[:160]})
+
+    template = os.path.join(case_dir, "venue-template.pptx")
+    result = ec.run(case_dir, out_dir, work_dir)
+    check("tpl_result_written", os.path.isfile(os.path.join(out_dir, "result.json")))
+    check("tpl_routed_to_build", result.get("mode") == "build", result.get("mode"))
+    check("tpl_status_success", result.get("status") == "success", result.get("status"))
+    check("tpl_pages_built", (result.get("slide_count") or 0) >= 4,
+          result.get("slide_count"))
+
+    applied = result.get("template_application") or {}
+    check("tpl_mode_supplied", applied.get("mode") == "supplied", applied.get("mode"))
+    check("tpl_starts_from_template",
+          (result.get("starting_file") or {}).get("role") == "template",
+          (result.get("starting_file") or {}).get("role"))
+
+    deck = os.path.join(out_dir, "deck.pptx")
+    if os.path.isfile(deck):
+        with zipfile.ZipFile(deck) as got, zipfile.ZipFile(template) as src:
+            shared = [n for n in src.namelist()
+                      if n.startswith(("ppt/slideMasters/", "ppt/slideLayouts/",
+                                       "ppt/theme/"))
+                      and (n not in got.namelist() or got.read(n) != src.read(n))]
+            check("tpl_parts_byte_identical", not shared,
+                  "%d 个模板部件，%d 个被改写" % (len(src.namelist()), len(shared)))
+            theme = got.read("ppt/theme/theme1.xml").decode("utf-8", "replace")
+            check("tpl_theme_inherited", "Georgia" in theme)
+            pinned = [n for n in got.namelist()
+                      if n.startswith("ppt/slides/slide") and b"<a:latin" in got.read(n)]
+            check("tpl_runs_do_not_pin_fonts", not pinned, "写死字体的页：%s" % pinned[:3])
+        audit_path = os.path.join(out_dir, "PAGE_AUDIT.json")
+        pages = 0
+        if os.path.isfile(audit_path):
+            with open(audit_path, encoding="utf-8") as fh:
+                pages = len((json.load(fh) or {}).get("pages") or [])
+        check("tpl_page_audit_covers_all", pages == (result.get("slide_count") or -1),
+              "%d 页 vs %s 页" % (pages, result.get("slide_count")))
+        maps = os.path.join(out_dir, "TEMPLATE_MAP.json")
+        check("tpl_map_written", os.path.isfile(maps))
+    else:
+        check("tpl_deck_exists", False, "没有 deck.pptx")
+    checks = os.path.join(out_dir, "CHECKS.json")
+    if os.path.isfile(checks):
+        with open(checks, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        blocked = [c for c in doc.get("checks") or []
+                   if not c.get("ok") and c.get("level") == "error"]
+        check("tpl_no_blocking_checks", not blocked,
+              "%d/%d 通过，阻断 %d" % (doc.get("passed"), doc.get("total"), len(blocked)))
+    for path in (out_dir, work_dir):
+        shutil.rmtree(path, ignore_errors=True)
+        os.makedirs(path, exist_ok=True)
+    return verdicts
+
+
 def parts_of(path):
     with zipfile.ZipFile(path) as zf:
         return {name: zf.read(name) for name in zf.namelist()}
@@ -142,6 +234,17 @@ def audit(case_dir, out_dir, work_dir):
     checks = json.load(open(checks_path, encoding="utf-8")) if os.path.isfile(checks_path) else {}
     check("pkg_checks_clean", checks.get("errors") == 0,
           "errors=%s/%s" % (checks.get("errors"), checks.get("total")))
+    applied = result.get("template_application") or {}
+    check("edit_template_parts_unchanged",
+          applied.get("template_byte_identical") is True
+          and not (applied.get("template_parts_changed") or []),
+          "%s 个部件，改动 %s" % (applied.get("template_parts"), applied.get("template_parts_changed")))
+    tmap = os.path.join(out_dir, "TEMPLATE_MAP.json")
+    mode = ""
+    if os.path.isfile(tmap):
+        with open(tmap, encoding="utf-8") as fh:
+            mode = (json.load(fh) or {}).get("mode") or ""
+    check("edit_template_map_written", mode == "inherited_from_starting_deck", mode)
 
     diff_text = open(os.path.join(out_dir, "DIFF.md"), encoding="utf-8").read() \
         if os.path.isfile(os.path.join(out_dir, "DIFF.md")) else ""
@@ -239,9 +342,25 @@ def main():
     passed = len([v for v in verdicts if v["ok"]])
     for v in verdicts:
         print("%-34s %s  %s" % (v["name"], "PASS" if v["ok"] else "FAIL", v["detail"]))
+
+    # the template half: a .pptx with no page to edit must be filled, not "edited"
+    tpl_dir = os.path.join(root, "template")
+    tpl_out = tempfile.mkdtemp(prefix="ppt-edit-tplout-")
+    tpl_work = tempfile.mkdtemp(prefix="ppt-edit-tplwork-")
+    if args.input:
+        print("\n# 指定了 --input，跳过模板用例（它需要自己造模板包）")
+    else:
+        make_template_case(tpl_dir)
+        print("\n# 模板用例：%s" % tpl_dir)
+        extra = audit_template(tpl_dir, tpl_out, tpl_work)
+        passed += len([v for v in extra if v["ok"]])
+        verdicts += extra
+        for v in extra:
+            print("%-34s %s  %s" % (v["name"], "PASS" if v["ok"] else "FAIL", v["detail"]))
+
     print("\n%d/%d PASS  output=%s" % (passed, len(verdicts), out_dir))
     if not args.keep:
-        for path in (root, out_dir, work_dir):
+        for path in (root, out_dir, work_dir, tpl_out, tpl_work):
             shutil.rmtree(path, ignore_errors=True)
     return 0 if passed == len(verdicts) else 1
 

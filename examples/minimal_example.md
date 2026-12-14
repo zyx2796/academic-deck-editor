@@ -98,3 +98,57 @@ python3 resources/edit_cli.py --input case --out out --work work --restore v1
 
 每次调用后，`DIFF.md` / `EVIDENCE_MAP.*` / `VERSIONS.json` / `CHANGES.md` / `REPORT.md`
 都会按磁盘上的 deck 重算——任何一步停下，交付目录都是自洽的。
+
+## 5. 输入是模板时（`venue-template.pptx` 只有母版，没有内容页）
+
+输入目录里把 `deck.pptx` 换成 0 页的模板即可，其余不变：
+
+```
+case-template/
+├── venue-template.pptx   # 只有母版/版式/主题，0 个内容页
+├── paper.md
+├── figure1.png
+└── case.json
+```
+
+```bash
+python3 main.py case-template out work
+```
+
+入口打印（本机真实结果）：
+
+```
+[1/3] 基线：起始 deck 原样交付
+   {"baseline": "copy", "slides": 0, "slide_size": [13.33, 7.5]}
+[2/3] 编辑/建页：按指令改并重算证据
+   {"status": "success", "slides": 7, "mode": "build", "case_id": "tpl-02"}
+[3/3] 导出：有渲染器就出 PDF
+   {"mode": "unavailable", ...}
+```
+
+`TEMPLATE_MAP.json` 关键字段：
+
+```json
+{"mode": "supplied",
+ "template_sha256": "…", "masters": 1, "layouts": 3,
+ "layouts_used": [{"slide": 1, "layout": "Title Slide"},
+                  {"slide": 2, "layout": "Title and Content"}],
+ "copied_parts": 11, "copied_digest": "…",
+ "deviations": []}
+```
+
+`PAGE_AUDIT.json` 里每一页都有 `layout` / `placeholders` / `size_pt` / `figure`：
+
+```json
+{"slide": 3, "role": "approach", "layout": "Title and Content",
+ "placeholders": [{"type": "title", "idx": 0, "size_pt": 28},
+                  {"type": "body", "idx": 1, "size_pt": 18}],
+ "figure": {"aspect_ratio": 1.0, "pixels": [400, 200]}}
+```
+
+想直接看"加载与不加载差多少"，跑：
+
+```bash
+python3 resources/ab.py --input case-template --out ab
+cat ab/AB.md
+```

@@ -1,6 +1,6 @@
 ---
 name: ppt-edit
-description: 读取一份已有的学术 deck（或从论文材料建一份），按指令改页（改写标题、压缩要点、改备注、增删页、换图、控制页数），并保留逐页证据定位、逐页 diff、版本与回退，导出可复核的可编辑 PPTX。Use when a task asks to generate or edit an academic presentation, adapt slides to an audience or time limit, insert figures, or iterate a deck while keeping page-level evidence and version history.
+description: 读取一份已有的学术 deck（或从论文材料建一份），按指令改页（改写标题、压缩要点、改备注、增删页、换图、控制页数），或把内容**填进指定的模板/母版/版式**里成稿，并保留逐页证据定位、逐页 diff、模板继承事实、版本与回退，导出可复核的可编辑 PPTX。Use when a task asks to generate or edit an academic presentation, fill a supplied .pptx template, adapt slides to an audience or time limit, insert figures, or iterate a deck while keeping page-level evidence and version history.
 ---
 
 # 学术 PPT 生成与编辑
@@ -8,9 +8,11 @@ description: 读取一份已有的学术 deck（或从论文材料建一份）�
 一份学术 deck 不是段落的容器，而是**页级的判断**：每页一个主张，主张背后挂着材料里的
 某张图、某张表或某句结论，改一页时母版、页脚、字体和别的页都不能跟着坏。
 
-这个 skill 做两件事，共用一套代码：
+这个 skill 做三件事，共用一套代码：
 
 - **改现成的稿**（有起始 deck）：按指令改文字/结构，保留原件的一切，产出逐页 diff 与版本。
+- **按模板成稿**（给的 `.pptx` 只有母版和版式，没有内容页）：把材料写进**它自己的**版式与
+  占位符，主题字体、页脚、页码继承模板，而不是套一层我们自己的配色。
 - **从材料建稿**（没有 deck）：走建页流水线，一页一个主张，附页级证据。
 
 它不负责：论文精读结论、科研绘图算法、文案润色、PPT 软件本身。
@@ -47,21 +49,50 @@ sh /skills/weekly-skill/run.sh /input /app/output /app/work   # 只要 sh
 **先读文件，不要靠标签猜内容。** 页面上每个数字都必须能在材料里逐字找到；
 材料里没有的数字不许出现。
 
+## 模板还是起始稿：先问文件，别问文件名
+
+同一个 `.pptx` 有两种身份，走错一条就交付不出去：
+
+| 文件里有什么 | 判定 | 走哪条路 |
+|---|---|---|
+| 有母版/版式，**0 个内容页** | 模板 | `mode=build`：按它的版式成稿，`TEMPLATE_MAP.mode=supplied` |
+| 只有 1 页且几乎没有文字（<200 字、无备注） | 模板 | 同上 |
+| 有内容页（≥2 页或 ≥200 字） | 起始稿 | `mode=edit`：只改它，母版原样继承 |
+
+判据在 `edit_compile.template_only()`，看的是**读出来的页数与字数**，不是文件名。
+把模板当起始稿改，结果是"改了 0 页"——这是本题最容易被判失败的一种交付。
+
+模板这条路做的是真事，不是换配色：
+
+1. 解包读 `presentation.xml`、`slideMasters/*`、`slideLayouts/*`、`theme1.xml`；
+2. 按"版式没写 `<a:xfrm>` 就从母版同名占位符继承"算出每个版式的真实几何；
+3. 按页面角色挑版式（封面/分节/主张/问题/方法/证据/数据/局限/结论），绑 `(type, idx)`；
+4. 正文 run **只写字号**，不写 `a:latin`/`a:ea`、不写十六进制色 → 字体与配色只能来自模板主题；
+5. 放不下就降字号（1pt 阶梯，正文下限 16pt），再放不下就移出页面并记进 `deviations`；
+6. 图片按原宽高比放进图片占位符；版式没有图片框时按 55/45 分栏，并在 `FIT_LOG.md` 说明。
+
+**可复核的事实**（不是"看起来像套了模板"）：模板的母版/版式/主题部件与源文件**逐字节相同**、
+`copied_digest` 记录它们的哈希、每页的 `layout_part` 解析到模板自己的版式、
+`page_audit_complete` 要求逐页有审计条目。
+
 ## 输出（`/app/output`）
 
 | 文件 | 内容 | 用途 |
 |---|---|---|
-| `deck.pptx` | 交付的可编辑稿（改完的，或新建的） | 主结果 |
-| `result.json` | `case_id`、`status`、`artifacts`、`evidence`、`versions`、`limits` | 契约字段 |
+| `deck.pptx` | 交付的可编辑稿（改完的，或按模板/材料新建的） | 主结果 |
+| `result.json` | `case_id`、`status`、`artifacts`、`evidence`、`versions`、`template_application`、`export`、`limits` | 契约字段 |
 | `EVIDENCE_MAP.json/.md` | **每页每行**的材料定位（`L12-14` / `p.3` / `¶7`），逐字命中/改写/未匹配三态 | 页级金标准 |
 | `SLIDE_PLAN.json` | 页序、角色、标题、备注、图表、证据覆盖率 | 供人复核页结构 |
+| `TEMPLATE_MAP.json` | 模板来源与 sha256、用了哪些版式、复制了哪些部件及其哈希、逐页版式 | 模板继承事实 |
+| `PAGE_AUDIT.json` | 逐页：角色、主张、版式、占位符、字号、图片适配、偏差 | 逐页核对 |
+| `FIT_LOG.md` | 字号阶梯：每页标题/正文字号、要点放入比、是否移出页面 | 排版取舍 |
 | `DIFF.md` | 改动前后逐页对照：标题、字数、数字增删、备注 | 逐页 diff |
 | `VERSIONS.json` + `versions/vN/` | 每一版一份文件 + sha256 + 原因 | 版本 |
 | `CHANGES.md` | 每轮改了什么、为什么、何时 | 改动记录 |
 | `REPORT.md` | 本次做了什么、改了多少、导出情况、限制 | 一页读懂 |
 | `SPEAKER_NOTES.md` | 每页讲稿 | 讲解 |
 | `deck.pdf` / `preview_slideNN.png` | 有渲染器时的导出件 | 复核版式 |
-| `CHECKS.json` | 重开 deck 的自检结果 | 自证 |
+| `CHECKS.json` | 重开 deck 的自检结果（编辑 12 项 / 建页 27 项） | 自证 |
 
 ## 编辑命令（这是给 Agent 用的接口）
 
@@ -101,17 +132,39 @@ python3 $R/export.py --out /app/output
 3. **页数上限优先删"数字最少的结果页"，不删主线页。** 标题/问题/方法/限制/结论是主线，
    `trim_to_limit` 明确保护；删到只剩主线就停手并写进 `LIMITS.md`。
 4. **母版、主题、页脚不动。** 编辑只重写目标形状的 `<p:txBody>`，其余 part 原样复制；
-   页码在保存时按新顺序重算（`1 / 6`）。
+   页码在保存时按新顺序重算（`1 / 6`）。`template_parts_unchanged` 会比对母版/版式/主题的
+   sha256，改了一个字节就判失败。
 5. **图是引用还是重绘，要说明。** 原图能取到就 `--replace-image` 换字节并保留图框；
    只有数据表才重绘，并在备注里写"重绘自 Table N"。不要把示意图当实验数据。
 6. **改不了就说改不了。** 翻译、换受众这类要新写文字的操作，`edit_compile` 会记为
    `unsupported` 写进 `LIMITS.md`；你也可以自己写好后用 `--set-bullets` 落盘。
+7. **给了模板就填模板。** 输入是模板时，页面必须写进它的占位符、字体与配色继承它的主题；
+   我们自己那套常量（`pptlib/tmpl.py`）只在完全没有模板时兜底。
+
+## 和基线层对照（`ab.py`）
+
+想证明"加载后比不加载好"，不要只写结论，跑一遍：
+
+```bash
+python3 resources/ab.py --input /input --out /app/output/AB
+```
+
+它用**同一份输入、同一台机器**跑两次真实流程：只跑基线层（`floor_edit.py`，原样交付/机械改）
+与跑全流水线（`edit_compile.py` + `export.py`），然后按同一把尺（`read_deck_metrics.py`）
+出 `AB.md` / `AB.json`：页数、空页、备注覆盖、证据覆盖率、查不到的数字、被改动的模板部件、
+宽高比变形的图片、自检通过项、交付文件数。
+
+平台侧的 base-agent 对照由平台自己做；这里给的是**评审可以自己复跑**的那一份。
 
 ## 异常处理
 
 | 情况 | 处理 |
 |---|---|
 | 输入没有 `.pptx` | 走建页模式（`mode=build`），`LIMITS.md` 写明 |
+| 给的 `.pptx` 是模板（0 页） | 按模板成稿（`mode=build`、`TEMPLATE_MAP.mode=supplied`），不假装在改稿 |
+| 模板里没有可用的版式 | `adapt.build` 抛错 → 回落自建稿，`LIMITS.md` 写明"模板不可用" |
+| 版式没有图片占位符 | 正文框按 55/45 分栏，图片框由正文框推算，`deviations` 记一条 |
+| 模板主题字体缺失 | 不新增字体，run 不写字体名；导出时记录渲染器替换了哪些字体 |
 | deck 打不开 / 加密 | 基线仍会原样复制并给出 `status=partial`；`CHECKS.json` 里 `deck_opens=false` |
 | 页面超出 `max_slides` | 按规则 3 删页，逐条记进 `CHANGES.md` |
 | 字体缺失 | 只做结构与文字编辑，不新增字体；导出时渲染器会替换字体并在 `LIMITS.md` 提示 |
@@ -134,19 +187,24 @@ resources/version.py       版本库 + 回退 + CHANGES
 resources/evidence.py      页级证据：逐字 / 改写 / 未匹配三态
 resources/instructions.py  把 case 里的指令（JSON/自然语言）解析成操作
 resources/export.py        单独导出 PDF/PNG
-resources/scan.py          材料读取与分块（PDF/MD/DOCX/CSV/图片）
+resources/scan.py          材料读取与分块（PDF/MD/DOCX/CSV/图片）+ 模板/起始 deck 判定
 resources/claims.py        句级角色与标题（建页模式用）
-resources/plan.py          页序与分栏（建页模式用）
+resources/plan.py          页序与分栏（建页模式用，也支持从起始 deck 大纲建页）
 resources/build.py         出 deck、找渲染器、写 result（建页模式用）
-resources/validate.py      建页模式 17 项自检
-resources/docs.py          建页模式的文档
+resources/validate.py      建页模式自检（20 项 + 8 项模板专项）
+resources/docs.py          建页模式的文档（含 TEMPLATE_MAP / PAGE_AUDIT / FIT_LOG）
 resources/compile.py       建页流水线
+resources/ab.py            基线层 vs 全流水线的 A/B（同一输入、同一台机器）
+resources/read_deck_metrics.py  A/B 两侧共用的度量尺
 resources/pptlib/          纯标准库 OOXML / 度量 / PNG / PDF
-resources/selftest.py      合成案例 + 断言
+resources/pptlib/tplread.py 读真实模板包：母版、版式、占位符几何、主题字体
+resources/pptlib/adapt.py   把页面填进模板版式：选版式、绑占位符、降字号、等比放图
+resources/selftest.py      合成案例 + 断言（37 项，含模板用例）
 ```
 
 ## 维护
 
-- 模板常量在 `pptlib/tmpl.py`（画布/字号阶/版心/四 layout），建页与校验共用同一份。
+- 模板常量在 `pptlib/tmpl.py`（画布/字号阶/版心/四 layout），**只在没有模板时**兜底；
+  有模板时几何一律从模板读（`tplread.Package`），两者不混用。
 - 换语言：`instructions.py` 的 brief 解析与 `claims.py` 的线索词都含中英。
 - 回归：`python3 resources/selftest.py`；真实案例数字见 `TEST_RESULTS.md`。

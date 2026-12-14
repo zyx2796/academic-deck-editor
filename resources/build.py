@@ -36,8 +36,14 @@ def _fit_image(box, width_px, height_px):
             "y": box["y"] + (box["h"] - h) / 2.0, "w": w, "h": h}
 
 
-def build_deck(plan, scan, out_dir, work_dir):
-    """Write deck.pptx from the plan; returns (path, media report, changes)."""
+def build_deck(plan, scan, out_dir, work_dir, template=None, footer=""):
+    """Write deck.pptx from the plan.
+
+    Two writers, one contract.  With a template the deck is filled into that
+    template's own master/layouts (see `pptlib/adapt.py`) so inheritance is real;
+    without one the built-in master in `pptlib/ooxml.py` is used.  Both return the
+    same tuple, so the validator never has to care which path ran.
+    """
     changes = plan.get("changes") or []
     deck = ooxml.Deck(title=plan.get("document_title") or "", author="slide-plan-compiler")
     media_report = []
@@ -83,8 +89,29 @@ def build_deck(plan, scan, out_dir, work_dir):
         deck.add_slide(slide)
 
     path = os.path.join(out_dir, "deck.pptx")
+    if template:
+        from pptlib import adapt
+        blobs = {name: blob for name, blob in deck.media}
+        filled = adapt.build(template, plan, out_dir, blobs, footer=footer)
+        return filled["path"], media_report, changes, filled
     deck.write(path)
-    return path, media_report, changes
+    return path, media_report, changes, None
+
+
+def _template_summary(filled):
+    facts = filled.get("template") or {}
+    return {"mode": "supplied",
+            "template_path": facts.get("path"),
+            "template_sha256": filled.get("template_sha256"),
+            "slide_size_in": facts.get("slide_size_in"),
+            "masters": [m["name"] for m in facts.get("masters") or []],
+            "layouts": [l["name"] for l in facts.get("layouts") or []],
+            "layouts_used": filled.get("layout_used"),
+            "copied_parts": len(filled.get("copied_parts") or []),
+            "copied_digest": filled.get("copied_digest"),
+            "theme": facts.get("theme"),
+            "deviations": filled.get("deviations") or [],
+            "note": "母版/版式/主题按字节复制；每页 <p:sldLayout> 指向模板自己的版式 part"}
 
 
 def _caption(figure):
@@ -150,7 +177,7 @@ def _soffice_convert(renderer, pptx_path, out_dir, profile):
     return subprocess.run(args, capture_output=True, timeout=240, env=env)
 
 
-def render_preview(pptx_path, out_dir, plan):
+def render_preview(pptx_path, out_dir, plan, filled=None):
     """Real render when possible; otherwise the deck's own geometry as a proof."""
     report = {"mode": "", "pdf": "", "png": "", "renderer": "", "notes": []}
     renderer = find_renderer()
@@ -165,7 +192,9 @@ def render_preview(pptx_path, out_dir, plan):
             target = os.path.join(out_dir, os.path.splitext(os.path.basename(pptx_path))[0]
                                   + ".pdf")
             if os.path.isfile(target) and os.path.getsize(target) > 1000:
-                report.update({"mode": "soffice", "renderer": renderer, "pdf": target})
+                report.update({"mode": "soffice", "renderer": renderer, "pdf": target,
+                               "pdf_fonts": _pdf_fonts(target),
+                               "pdf_pages": _pdf_pages(target)})
                 png = _pdf_to_png(target, out_dir)
                 if png:
                     report["png"] = png
@@ -175,9 +204,44 @@ def render_preview(pptx_path, out_dir, plan):
         report["mode"] = "geometry_proof"
         report["notes"].append("容器内没有可用的幻灯片渲染器，预览由同一套版面度量绘制；"
                                "看的是位置与溢出，不是字体渲染。")
-        proof = _geometry_proof(pptx_path, out_dir, plan)
+        proof = _geometry_proof(pptx_path, out_dir, plan, filled)
         report.update(proof)
+        if report.get("pdf"):
+            report["pdf_pages"] = _pdf_pages(report["pdf"])
+            report["pdf_fonts"] = _pdf_fonts(report["pdf"])
     return report
+
+
+def _pdf_pages(path):
+    """Page count, read from the PDF the exporter actually produced."""
+    try:
+        with open(path, "rb") as handle:
+            body = handle.read()
+    except OSError:
+        return 0
+    return body.count(b"/Type /Page") - body.count(b"/Type /Pages")
+
+
+def _pdf_fonts(path):
+    """Font names actually used in the exported PDF.
+
+    A PDF that quietly substituted a font is the failure this records: the names
+    here are compared with the theme's, so "exported fine" is a claim with
+    evidence rather than a hope.
+    """
+    try:
+        with open(path, "rb") as handle:
+            body = handle.read()
+    except OSError:
+        return []
+    out = []
+    for match in re.finditer(rb"/BaseFont\s*/([#\w+.,-]+)", body):
+        name = match.group(1).decode("latin-1")
+        name = re.sub(r"^[A-Z]{6}\+", "", name)
+        name = re.sub(r"[-,].*$", "", name)
+        if name and name not in out:
+            out.append(name)
+    return out
 
 
 def _pdf_to_png(pdf_path, out_dir):
@@ -197,17 +261,27 @@ def _pdf_to_png(pdf_path, out_dir):
     return ""
 
 
-def _geometry_proof(pptx_path, out_dir, plan):
-    """Draw the plan's own boxes and measured text widths."""
+def _geometry_proof(pptx_path, out_dir, plan, filled=None):
+    """Draw the boxes the slides actually reference, and the measured text.
+
+    In template mode the boxes come from the template's own placeholder
+    geometry (read back from the audit), not from this skill's defaults --
+    otherwise the "proof" would be a picture of a template nobody used.
+    """
     result = {"pdf": "", "png": ""}
-    cw, ch = tmpl.CANVAS_IN
+    cw, ch = (tuple((filled or {}).get("template", {}).get("slide_size_in") or [])
+              or tmpl.CANVAS_IN)
+    boxes = {a["slide"]: {p["role"]: {"x": p["box_in"][0], "y": p["box_in"][1],
+                                      "w": p["box_in"][2], "h": p["box_in"][3]}
+                          for p in a.get("placeholders") or [] if p.get("box_in")}
+             for a in (filled or {}).get("audit") or []}
     dpi = 110
     pages = []
     for index, slide in enumerate(plan["slides"], 1):
         page = raster.PdfPage(cw * 72, ch * 72)
         canvas = raster.Canvas(cw * dpi, ch * dpi, dpi=dpi)
         with_figure = bool(slide.get("figure") or slide.get("table"))
-        geo = tmpl.geometry(slide["layout"], with_figure=with_figure)
+        geo = boxes.get(index) or tmpl.geometry(slide["layout"], with_figure=with_figure)
         _paint(page, canvas, geo, slide, dpi, index, len(plan["slides"]))
         pages.append(page)
         if index == 1:
@@ -273,6 +347,12 @@ def _paint(page, canvas, geo, slide, dpi, index, total):
             for c_index, cell in enumerate(row):
                 x = body["x"] + c_index * body["w"] / max(len(row), 1)
                 page.text(x * 72 + 4, y * 72 + row_h * 72 * 0.68, 9, str(cell)[:24], ink)
+    if geo.get("figure") and not geo.get("pic"):
+        geo = dict(geo)
+        geo["pic"] = geo["figure"]
+    if geo.get("table") and slide.get("table") and not geo.get("body"):
+        geo = dict(geo)
+        geo["body"] = geo["table"]
     pic = geo.get("pic")
     if pic and slide.get("figure"):
         figure = slide["figure"]
@@ -317,7 +397,7 @@ def _paint(page, canvas, geo, slide, dpi, index, total):
 
 # ---------------------------------------------------------------- result ----
 def write_result(plan, scan, out_dir, deck_path, media_report, checks, preview,
-                 render_report):
+                 render_report, filled=None):
     contract = (scan.get("contract") or {}).get("output_contract") or {}
     artifacts = {}
     for name in ("deck.pptx", "preview.pdf", "preview_slide01.png"):
@@ -334,6 +414,9 @@ def write_result(plan, scan, out_dir, deck_path, media_report, checks, preview,
         "limits": "LIMITS.md",
         "change": "CHANGE_LOG.md",
         "source": "SOURCE_MAP.json",
+        "template": "TEMPLATE_MAP.json",
+        "audit": "PAGE_AUDIT.json",
+        "fit": "FIT_LOG.md",
     }
     resolved = {}
     for key in contract:
@@ -352,6 +435,12 @@ def write_result(plan, scan, out_dir, deck_path, media_report, checks, preview,
             resolved[key] = "uncertainty"
         elif any(token in low for token in ("change", "edit")):
             resolved[key] = paths["change"]
+        elif any(token in low for token in ("template", "master", "layout", "theme", "font")):
+            resolved[key] = paths["template"]
+        elif any(token in low for token in ("audit", "page", "deviation", "per_page")):
+            resolved[key] = paths["audit"]
+        elif any(token in low for token in ("fit", "overflow")):
+            resolved[key] = paths["fit"]
         elif any(token in low for token in ("qa", "check", "report", "valid")):
             resolved[key] = paths["check"]
         elif any(token in low for token in ("outline", "plan", "structure", "page")):
@@ -391,8 +480,17 @@ def write_result(plan, scan, out_dir, deck_path, media_report, checks, preview,
         "preview": {"mode": preview.get("mode"), "pdf": preview.get("pdf"),
                     "png": preview.get("png"), "notes": preview.get("notes", [])},
         "media": media_report,
-        "font_plan": {"latin": tmpl.FONTS["latin"], "ea": tmpl.FONTS["ea"],
-                      "declared_in": "theme + every run, so a substitute face keeps metrics"},
+        "font_plan": ({"latin": (filled or {}).get("template", {}).get("theme", {}).get("major", ""),
+                       "ea": (filled or {}).get("template", {}).get("theme", {}).get("major_ea", ""),
+                       "declared_in": "模板主题（major/minor），文本 run 不写字体名，随主题继承"}
+                      if filled else
+                      {"latin": tmpl.FONTS["latin"], "ea": tmpl.FONTS["ea"],
+                       "declared_in": "内部模板主题 + 每个 run，字体被替换时度量不变"}),
+        "template_application": (_template_summary(filled) if filled else
+                                 {"mode": "builtin", "layouts_used": [],
+                                  "copied_parts": 0, "deviations": [],
+                                  "note": "输入未提供 .pptx 模板，使用内置母版（同样是真母版/版式，"
+                                          "不是截图）"}),
     })
     path = os.path.join(out_dir, "result.json")
     with open(path, "w", encoding="utf-8") as handle:

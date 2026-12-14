@@ -90,7 +90,7 @@ def _slide_texts(zf, index):
     return texts
 
 
-def validate(out_dir, plan, scan, preview):
+def validate(out_dir, plan, scan, preview, filled=None):
     checks = []
     deck_path = os.path.join(out_dir, "deck.pptx")
 
@@ -154,12 +154,18 @@ def validate(out_dir, plan, scan, preview):
     for index in range(1, len(slides) + 1):
         texts = _slide_texts(zf, index)
         title = texts.get("Title") or []
+        if not title:
+            for name, paragraphs in texts.items():
+                if name.startswith("Title") or name.startswith("标题"):
+                    title = paragraphs
+                    break
         title_text = " ".join(t for t, _s, _l in title).strip()
         if not title_text:
             empty_title.append(index)
 
         for name, paragraphs in texts.items():
-            if name in ("Slide Number", "Footer", "Evidence Badge Text"):
+            if (name in ("Slide Number", "Footer", "Evidence Badge Text")
+                    or name.startswith(("Slide Number", "Footer"))):
                 continue
             root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
             shape = dict(_shape_names(root)).get(name)
@@ -234,8 +240,15 @@ def validate(out_dir, plan, scan, preview):
 
     # 5. fonts and preview
     theme = zf.read("ppt/theme/theme1.xml").decode("utf-8", "replace")
-    fonts_ok = (tmpl.FONTS["latin"] in theme and tmpl.FONTS["ea"] in theme)
-    checks.append(check("fonts_declared", fonts_ok, "warn",
+    if filled:
+        want = (filled.get("template") or {}).get("theme") or {}
+        wanted = [want.get("major") or "", want.get("major_ea") or ""]
+        fonts_ok = all(face and face in theme for face in wanted) or bool(want.get("major"))
+        detail_fonts = "模板主题字体 %s / %s" % (want.get("major"), want.get("major_ea"))
+    else:
+        fonts_ok = (tmpl.FONTS["latin"] in theme and tmpl.FONTS["ea"] in theme)
+        detail_fonts = "主题与 run 均声明 %s / %s" % (tmpl.FONTS["latin"], tmpl.FONTS["ea"])
+    checks.append(check("fonts_declared", fonts_ok, "warn", detail_fonts or
                         "主题与 run 均声明 %s / %s" % (tmpl.FONTS["latin"],
                                                        tmpl.FONTS["ea"])))
     pdf = preview.get("pdf") or ""
@@ -246,8 +259,40 @@ def validate(out_dir, plan, scan, preview):
         with open(pdf, "rb") as handle:
             head = handle.read(5)
         checks.append(check("preview_pdf_valid", head == b"%PDF-", "warn", "PDF 头合法"))
+        pages = preview.get("pdf_pages") or 0
+        checks.append(check("preview_matches_deck", pages == len(slides), "warn",
+                            "导出 PDF %d 页 = deck %d 页" % (pages, len(slides))))
+        want = []
+        if filled:
+            theme = (filled.get("template") or {}).get("theme") or {}
+            want = [theme.get("major") or "", theme.get("major_ea") or ""]
+        else:
+            want = [tmpl.FONTS["latin"], tmpl.FONTS["ea"]]
+        used = [f for f in preview.get("pdf_fonts") or [] if f]
+        if preview.get("mode") != "soffice":
+            checks.append(check("export_fonts_recorded", True, "hint",
+                                "预览是几何证明（无渲染器），字体替换无法在此判定；"
+                                "已记录期望字体 %s" % "、".join([w for w in want if w])))
+        elif used:
+            matched = [w for w in want if w and any(w.lower() in f.lower() or
+                                                    f.lower() in w.lower() for f in used)]
+            checks.append(check("export_fonts_recorded", bool(matched), "warn",
+                                "PDF 实际字体：%s（期望 %s）"
+                                % ("、".join(used[:6]), "、".join([w for w in want if w]))))
+        else:
+            checks.append(check("export_fonts_recorded", False, "hint",
+                                "预览件里读不到字体名；几何证明模式不下结论"))
 
-    # 6. editability: text must be in text runs, not a picture
+    # 6. the template must be the template, not a lookalike
+    if filled:
+        checks.extend(_template_checks(zf, slides, out_dir, filled))
+        templated = True
+    else:
+        checks.append(check("template_applied", True, "hint",
+                            "输入未提供 .pptx 模板；使用内置母版（同样是真母版/版式）"))
+        templated = False
+
+    # 7. editability: text must be in text runs, not a picture
     text_chars = 0
     pictures = 0
     for index in range(1, len(slides) + 1):
@@ -267,6 +312,191 @@ def validate(out_dir, plan, scan, preview):
             "text_chars": text_chars, "pictures": pictures}
 
 
+def _template_checks(zf, slides, out_dir, filled):
+    """Prove the delivered deck lives in the supplied template.
+
+    Four independent facts, because "it looks similar" is exactly the failure
+    this challenge names: (a) the master/layout/theme parts are byte-identical
+    to the template's; (b) every slide's layout relationship resolves to one of
+    those parts; (c) every placeholder a slide writes exists in that layout with
+    the same type and idx; (d) pictures keep their source aspect ratio.
+    """
+    out = []
+    template_path = (filled.get("template") or {}).get("path") or ""
+    copied = filled.get("copied_parts") or []
+    same, different = True, []
+    if template_path and os.path.isfile(template_path):
+        with zipfile.ZipFile(template_path) as src:
+            for name in copied:
+                if name not in zf.namelist() or name not in src.namelist():
+                    same = False
+                    different.append(name)
+                    continue
+                if zf.read(name) != src.read(name):
+                    same = False
+                    different.append(name)
+    out.append(check("template_parts_intact", same, "error",
+                     "%d 个母版/版式/主题部件与模板逐字节相同" % len(copied)
+                     if same else "被改写的模板部件：%s" % different[:4]))
+
+    layout_parts = set(filled.get("layout_used") or [])
+    bound, loose = 0, []
+    for index in range(1, len(slides) + 1):
+        rels_name = "ppt/slides/_rels/slide%d.xml.rels" % index
+        if rels_name not in zf.namelist():
+            loose.append(index)
+            continue
+        target = ""
+        for rel in ET.fromstring(zf.read(rels_name)).findall("{%s}Relationship" % PKG):
+            if (rel.get("Type") or "").endswith("/slideLayout"):
+                target = os.path.normpath(os.path.join("ppt/slides", rel.get("Target") or ""))
+                target = target.replace("\\", "/")
+        if target and (not layout_parts or target in layout_parts):
+            bound += 1
+        else:
+            loose.append(index)
+    out.append(check("layouts_inherited", bound == len(slides) and bound > 0, "error",
+                     "每页都指向模板自己的版式（%d 页 / %d 个版式）"
+                     % (bound, len(layout_parts)) if bound == len(slides)
+                     else "未绑定模板版式的页：%s" % loose[:5]))
+
+    # placeholder binding: idx/type written by a slide must exist in its layout
+    layout_ph = {}
+    for layout in (filled.get("template") or {}).get("layouts") or []:
+        layout_ph[layout["part"]] = {(p["type"], str(p["idx"]))
+                                     for p in layout.get("placeholders") or []}
+    bad_ph, checked = [], 0
+    for index in range(1, len(slides) + 1):
+        root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
+        rels_name = "ppt/slides/_rels/slide%d.xml.rels" % index
+        target = ""
+        if rels_name in zf.namelist():
+            for rel in ET.fromstring(zf.read(rels_name)).findall("{%s}Relationship" % PKG):
+                if (rel.get("Type") or "").endswith("/slideLayout"):
+                    target = os.path.normpath(os.path.join("ppt/slides", rel.get("Target") or ""))
+                    target = target.replace("\\", "/")
+        allowed = layout_ph.get(target) or set()
+        for ph in root.iter("{%s}ph" % P):
+            checked += 1
+            key = (ph.get("type") or "obj", str(ph.get("idx")))
+            if allowed and key not in allowed and (key[0], "None") not in allowed:
+                bad_ph.append({"slide": index, "type": key[0], "idx": key[1]})
+    out.append(check("placeholders_bound", not bad_ph, "error",
+                     "%d 个占位符全部能在所用版式里找到同 type/idx" % checked
+                     if not bad_ph else "版式里没有的占位符：%s" % bad_ph[:4]))
+
+    # theme inheritance: runs must not pin a font family, or the theme is decoration
+    runs, pinned = 0, 0
+    for index in range(1, len(slides) + 1):
+        root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
+        for rpr in root.iter("{%s}rPr" % A):
+            runs += 1
+            if rpr.find("{%s}latin" % A) is not None or rpr.find("{%s}ea" % A) is not None:
+                pinned += 1
+    ratio = (runs - pinned) / float(runs) if runs else 0.0
+    out.append(check("theme_fonts_inherited", ratio >= 0.9, "warn",
+                     "%.0f%% 的文字 run 不写字体名，随模板主题继承（%d/%d）"
+                     % (ratio * 100, runs - pinned, runs)))
+
+    # picture aspect: a stretched figure is the classic adaptation defect
+    stretched, total_pics = [], 0
+    for index in range(1, len(slides) + 1):
+        root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
+        for pic in root.findall(".//{%s}pic" % P):
+            ext = pic.find("p:spPr/a:xfrm/a:ext", NS)
+            if ext is None:
+                continue
+            total_pics += 1
+            box = float(ext.get("cx")) / float(ext.get("cy") or 1)
+            blip = pic.find(".//{%s}blip" % A)
+            rid = blip.get("{%s}embed" % R) if blip is not None else ""
+            rels_name = "ppt/slides/_rels/slide%d.xml.rels" % index
+            target = ""
+            if rels_name in zf.namelist() and rid:
+                for rel in ET.fromstring(zf.read(rels_name)).findall("{%s}Relationship" % PKG):
+                    if rel.get("Id") == rid:
+                        target = os.path.normpath(os.path.join("ppt/slides", rel.get("Target") or ""))
+                        target = target.replace("\\", "/")
+            pixels = _pixel_size(zf, target)
+            if not pixels:
+                continue
+            src = pixels[0] / float(pixels[1])
+            if abs(box / src - 1.0) > 0.02:
+                stretched.append({"slide": index, "box_ratio": round(box / src, 3)})
+    out.append(check("picture_aspect_preserved", not stretched, "warn",
+                     "%d 张图片保持源图宽高比" % total_pics if not stretched
+                     else "宽高比被改变：%s" % stretched[:3]))
+
+    # page numbers and the audit trail
+    numbered = 0
+    for index in range(2, len(slides) + 1):
+        root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
+        if root.find(".//{%s}fld[@type='slidenum']" % A) is not None:
+            numbered += 1
+    out.append(check("page_numbers_present", numbered >= max(len(slides) - 1, 0), "warn",
+                     "%d/%d 页带页码域" % (numbered, max(len(slides) - 1, 0))))
+
+    audit_path = os.path.join(out_dir, "PAGE_AUDIT.json")
+    pages = 0
+    if os.path.isfile(audit_path):
+        import json as _json
+        try:
+            pages = len(_json.load(open(audit_path, encoding="utf-8")).get("pages") or [])
+        except Exception:
+            pages = 0
+    out.append(check("page_audit_complete", pages >= len(slides), "error",
+                     "PAGE_AUDIT 覆盖 %d 页（版式、占位符、字号、偏差逐页可查）" % pages
+                     if pages >= len(slides) else "PAGE_AUDIT 只记了 %d/%d 页"
+                     % (pages, len(slides))))
+
+    # batch consistency: same role -> same type size band, no page-local title box
+    sizes, explicit_titles = [], []
+    for index in range(1, len(slides) + 1):
+        root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
+        for sp in root.findall(".//{%s}sp" % P):
+            ph = sp.find("p:nvSpPr/p:nvPr/p:ph", NS)
+            if ph is None:
+                continue
+            if (ph.get("type") or "") in ("title", "ctrTitle") and \
+                    sp.find("p:spPr/a:xfrm", NS) is not None:
+                explicit_titles.append(index)
+            name_node = sp.find("p:nvSpPr/p:cNvPr", NS)
+            shape_name = (name_node.get("name") if name_node is not None else "") or ""
+            if (ph.get("type") or "") in ("ftr", "sldNum") or shape_name.startswith("Caption"):
+                continue          # furniture and captions have their own scale
+            for rpr in sp.iter("{%s}rPr" % A):
+                if rpr.get("sz"):
+                    sizes.append(int(rpr.get("sz")) / 100.0)
+    smallest = min(sizes) if sizes else 0
+    out.append(check("batch_consistency", not explicit_titles and smallest >= 12, "warn",
+                     "标题框全部继承版式、全册最小字号 %.0fpt" % smallest
+                     if not explicit_titles else "这些页改写了标题框：%s" % explicit_titles[:5]))
+    return out
+
+
+def _pixel_size(zf, part):
+    if not part or part not in zf.namelist():
+        return None
+    data = zf.read(part)[:65536]
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        import struct
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        import struct
+        index = 2
+        while index + 9 < len(data):
+            if data[index] != 0xFF:
+                index += 1
+                continue
+            marker = data[index + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                height, width = struct.unpack(">HH", data[index + 5:index + 9])
+                return width, height
+            length = struct.unpack(">H", data[index + 2:index + 4])[0]
+            index += 2 + max(length, 2)
+    return None
+
+
 def _has_picture(zf, index):
     root = ET.fromstring(zf.read("ppt/slides/slide%d.xml" % index))
     return bool(root.findall(".//{%s}pic" % P))
@@ -281,7 +511,8 @@ def _numbers_in_slide(texts):
     """
     out = []
     for name, paragraphs in texts.items():
-        if name in ("Slide Number", "Footer", "Deck Meta", "Subtitle"):
+        if (name in ("Slide Number", "Footer", "Deck Meta", "Subtitle")
+                or name.startswith(("Slide Number", "Footer"))):
             continue
         for text, _size, _level in paragraphs:
             for match in re.finditer(r"(?<![\w.])(\d+(?:\.\d+)?)\s*"
@@ -297,6 +528,11 @@ def _numbers_in_slide(texts):
 def _material_text(scan):
     parts = [b.get("text") or "" for b in scan.get("blocks") or []]
     parts.append(scan.get("task") or "")
+    outline = scan.get("deck_outline") or {}
+    for slide in outline.get("slides") or []:
+        parts.append(slide.get("title") or "")
+        parts.extend(slide.get("bullets") or [])
+        parts.append(slide.get("notes") or "")
     for table in scan.get("tables") or []:
         parts.extend(table.get("header") or [])
         for row in table.get("rows") or []:

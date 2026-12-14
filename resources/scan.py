@@ -33,6 +33,8 @@ GENERATED = {"slide_plan.json", "evidence_map.json", "evidence_map.md",
              "source_map.json", "result.json", "deck.pptx", "preview.pdf",
              "preview_slide01.png"}
 TABLE_EXT = {".csv", ".tsv"}
+DECK_EXT = {".pptx", ".potx", ".pptm"}
+TEMPLATE_WORDS = ("template", "模板", "master", "theme", "layout", "版式")
 
 HEADING = re.compile(r"^\s{0,3}(#{1,4})\s+(.+?)\s*$")
 LATEX_SECTION = re.compile(r"^\s*\\(section|subsection|subsubsection)\*?\{([^}]*)\}")
@@ -206,15 +208,36 @@ def _pdf_text_fallback(path):
         try:
             blob = zlib.decompress(blob)
         except Exception:
-            continue
+            # an uncompressed content stream is legal; skipping it made a small
+            # plain PDF read as "empty material", which is a wrong claim about
+            # the source rather than a wrong extraction
+            pass
         if b"Tj" not in blob and b"TJ" not in blob:
             continue
-        pieces = []
-        for token in PDF_OP_TEXT.findall(blob.decode("latin-1", "replace")):
-            inner = token[1:-1]
+        # Two string encodings appear in real PDFs: literal "(...)" and hex
+        # "<...>".  A Type0/CJK font usually writes UTF-16BE in hex, and reading
+        # only the literal form made such a paper look empty -- which then looked
+        # like "the material has no text" instead of "the extractor could not".
+        body = blob.decode("latin-1", "replace")
+        spans = []
+        for match in re.finditer(r"\((?:\\.|[^\\()])*\)", body):
+            inner = match.group(0)[1:-1]
             inner = re.sub(r"\\([()\\])", r"\1", inner)
             inner = inner.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
-            pieces.append(inner)
+            spans.append((match.start(), inner))
+        for match in re.finditer(r"<([0-9A-Fa-f\s]{4,})>", body):
+            digits = re.sub(r"\s+", "", match.group(1))
+            if len(digits) % 4:
+                continue
+            try:
+                decoded = bytes.fromhex(digits).decode("utf-16-be")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            decoded = "".join(ch if ch.isprintable() else " " for ch in decoded)
+            if sum(1 for ch in decoded if ch.isalnum()) >= 2:
+                spans.append((match.start(), decoded))
+        spans.sort(key=lambda item: item[0])
+        pieces = [text for _pos, text in spans]
         text = " ".join(pieces)
         text = re.sub(r"\s{2,}", " ", text).strip()
         if text:
@@ -358,12 +381,69 @@ def scan(input_dir, work_dir=None):
                 table["path"] = rel
                 found["tables"].append(table)
             continue
+        if ext in DECK_EXT:
+            try:
+                from pptlib import tplread
+                facts = tplread.Package(path).facts()
+            except Exception as error:
+                found["other"].append(rel)
+                found.setdefault("unreadable", []).append(
+                    {"path": rel, "kind": "deck", "reason": str(error)[:120]})
+                continue
+            item = {"path": rel, "abs": path, "sha256": facts["sha256"],
+                    "slides": facts["existing_slides"], "facts": facts,
+                    "looks_template": tplread.looks_like_template(path)}
+            named = any(word in base for word in TEMPLATE_WORDS)
+            if not found.get("template") and (item["looks_template"] or named):
+                found["template"] = item
+                continue
+            if item["slides"] and not found.get("starting_deck"):
+                found["starting_deck"] = item
+                continue
+            found.setdefault("extra_decks", []).append(item)
+            continue
         if ext in IMAGE_EXT:
             width, height, kind = image_size(path)
             found["images"].append({"path": rel, "abs": path, "ext": kind,
                                     "w": width, "h": height})
             continue
         found["other"].append(rel)
+
+    # A case may hand over a starting deck instead of a paper.  When there is
+    # little or no prose to read, the deck *is* the material: read its outline
+    # and carry its figures across, instead of inventing a talk from nothing.
+    chars = sum(len(b.get("text") or "") for b in found["blocks"])
+    if found.get("starting_deck") and chars < 400:
+        from pptlib import tplread
+        deck_path = found["starting_deck"]["abs"]
+        try:
+            outline = tplread.deck_outline(deck_path)
+        except Exception as error:
+            found.setdefault("unreadable", []).append(
+                {"path": found["starting_deck"]["path"], "kind": "deck-outline",
+                 "reason": str(error)[:120]})
+            outline = None
+        if outline:
+            if work_dir:
+                media = tplread.deck_media(deck_path, os.path.join(work_dir, "deck_media"))
+                by_slide = {}
+                for entry in media:
+                    width, height, kind = image_size(entry["abs"])
+                    rel = "deck#slide%d" % entry["slide"]
+                    found["images"].append({"path": rel, "abs": entry["abs"], "ext": kind,
+                                            "w": width, "h": height, "from_deck": True})
+                    by_slide.setdefault(entry["slide"], []).append(rel)
+                for position, slide in enumerate(outline["slides"], 1):
+                    if by_slide.get(position):
+                        slide["image"] = by_slide[position][0]
+            found["deck_outline"] = outline
+            found["text"].append({"path": found["starting_deck"]["path"],
+                                  "chars": sum(len(s["title"]) + sum(len(b) for b in s["bullets"])
+                                               for s in outline["slides"])})
+    if not found.get("template") and found.get("starting_deck"):
+        # a deck already carries a master and layouts: adapting it to itself is
+        # a legitimate (if unambitious) template, and better than guessing one
+        found["template"] = found["starting_deck"]
 
     found["files"] = [os.path.relpath(f, input_dir) for f in files]
     if not found["case_id"]:

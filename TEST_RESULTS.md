@@ -1,53 +1,93 @@
 # 回归与自检结果
 
 全部在本机（Windows 11 / Python 3.13）跑出，命令与数字可直接复现。
-正式测试案例由平台提供，不在本地；下面是**等价自建案例**。
+正式测试案例由平台提供，不在本地；下面是**等价自建案例**（输入是自建的论文/模板，
+不是平台那三个案例的答案）。
 
-## 一、编辑态（有起始 deck）
+## 一、编辑态（输入里有内容页的起始 deck）
 
-起始稿统一用建页模式生成的一份 7 页学术 deck（`pptlib` 产出的真实 OOXML，含母版/布局/备注）。
-
-| 案例 | 输入 | 指令来源 | 页数 | 状态 | 结构校验 | 证据覆盖率 | 版本 |
+| 案例 | 输入 | 指令来源 | 页数 | 状态 | 结构校验 | 证据覆盖率 | 模板部件 |
 |---|---|---|---|---|---|---|---|
-| `pe1` | deck + paper.md | `edit.json`（改标题/压缩/改备注）+ `max_slides=6` | 7→6 | success | 10/10 | 1.0 | v2 |
-| `pe2` | 接 `pe1` | `edit_cli` 单步：改标题 + 压缩 | 6 | success | 10/10 | 1.0 | v3 |
-| `pe3` | 同 `pe1` | 三层入口 `main.py` 全流程 | 7→6 | success | 10/10 | 1.0 | v2 |
-| `pe5` | deck + paper.md | `instructions.md`（中文自然语言）+ `max_slides=6` | 7→6 | success | 10/10 | 1.0 | v2 |
-| `pe6` | deck + paper.md | 无指令、无页数上限 | 7 | success | 10/10 | 1.0 | v2 |
+| `pe1` | `start_deck.pptx`(7 页) + `paper.md` | `edit.json` + `max_slides=6` | 7→6 | success | 12/12，errors=0 | 1.0 | 13 个，0 改动 |
+| `pe5` | 同上 | `instructions.md`（中文自然语言） | 7→6 | success | 12/12，errors=0 | 1.0 | 13 个，0 改动 |
+| `pe6` | 同上 | 无指令、无页数上限 | 7 | success | 12/12，errors=0 | 1.0 | 13 个，0 改动 |
+| `editcase` | 合成稿 + `edit.json` | 改标题/压缩/改备注 + `max_slides=5` | 6→5 | success | 12/12，errors=0 | 1.0 | 13 个，0 改动 |
 | `pe7` | **损坏的 pptx**（伪造 zip） | — | 0 | failed | — | — | — |
 
 `pe7` 的行为是刻意的：基线把起始文件原样放到 `output/deck.pptx`，`result.json` 记
 `status=failed`，`LIMITS.md` 写明"交付的是基线 + 编辑层异常"，不假装改成功。
 
-## 二、建页态（没有 deck，回落建页）
+## 二、建页态（没有 deck，从材料生成）
 
 | 案例 | 材料 | 页数 | 状态 | 自检 |
 |---|---|---|---|---|
-| `t1` | md（摘要/方法/结果/图注） | 7 | success | 17/17，errors=0 |
-| `t4` | md + `release.csv`（四列表） | 8 | success | 17/17，errors=0 |
-| `pe4` | md + 3 张 PNG | 7 | success | 17/17，errors=0 |
+| `ppt_t1` | `paper.md`（摘要/方法/结果/图注） | 7 | success | 20/20，errors=0 |
+| `ppt_t4` | `paper.md` + `release.csv`（四列表） | 8 | success | 20/20，errors=0 |
 
-建页态另附版本记录（`v1`），保证两条路径的 `result.json` 字段一致。
+## 三、模板态（给的 `.pptx` 只有母版与版式）
 
-## 三、自检 `resources/selftest.py`
+| 案例 | 输入 | 判定 | 页数 | 状态 | 自检 | 模板 |
+|---|---|---|---|---|---|---|
+| `tpl_in` | 模板（0 页）+ `paper.md` | 模板 → `mode=build` | 7 | success | **27/27** | `mode=supplied`，3 个版式，11 个部件 |
+| `tpaper` | 模板（0 页）+ `paper.md` + 图 | 模板 → `mode=build` | 7 | success | **27/27** | `mode=supplied`，3 个版式，图落图片占位符 |
 
-**23/23 PASS**。断言覆盖（节选）：
+这两例里 `template_application.deviations` 都是空：没有哪一页需要"版式没有图片框、
+只好分栏"这种降级。模板的母版/版式/主题在交付包里与源模板**逐字节相同**。
+
+改动前同一份 `tpl_in` 跑出来是 **0 页**（被当成起始稿，而它没有页可改）——
+这是这一版修掉的主要缺陷。
+
+还有一种输入：**起始稿和场馆模板同时出现**（`mixed`）。这时按"有内容页的那个"当起始稿，
+母版原样保留（不擅自改风格），另外把画布与主题字体是否与场馆模板一致记进
+`TEMPLATE_MAP.json` 的 `venue_template`，并加一条 `venue_template_match` 警告项
+（该例：画布一致、字体不一致 → 12/13，`errors=0`，提示而不是失败）。
+
+## 四、A/B：基线层 vs 全流水线
+
+`python3 resources/ab.py --input <case> --out <ab>` 用同一份输入跑两次真实流程。
+
+`tpaper`（模板 + 论文 + 图）：
+
+| 指标 | 基线层 | 本 skill |
+|---|---|---|
+| 页数 | 0 | 7 |
+| 备注覆盖 | 0 | 1 |
+| 页级证据覆盖率 | 0 | 1 |
+| 自检通过项 | 0 | 27 |
+| 交付文件数 | 3 | 23 |
+
+`editcase`（编辑型）：
+
+| 指标 | 基线层 | 本 skill |
+|---|---|---|
+| 页数 | 6 | 5（`max_slides=5`） |
+| 页级证据覆盖率 | 0 | 1 |
+| 自检通过项 | 0 | 12 |
+| 交付文件数 | 3 | 14 |
+| 母版/版式/主题改动 | — | 0 |
+
+基线层是"原样交付 + 机械改"，所以它的页数也许一样多，但证据、自检、版本都是 0；
+这正是加载之后真正多出来的部分。
+
+## 五、自检 `resources/selftest.py`
+
+**37/37 PASS**（编辑 23 + 模板 12 + 模板感知 2）。关键断言：
 
 | 断言 | 为什么要有它 |
 |---|---|
-| `untouched_parts_byte_identical` | 只改文字时，母版/主题/布局/`docProps` 必须逐字节不变——这是"改一页不毁全稿"的直接证据 |
+| `untouched_parts_byte_identical` | 只改文字时，母版/主题/布局/`docProps` 必须逐字节不变——"改一页不毁全稿"的直接证据 |
+| `edit_template_parts_unchanged` | 编辑态也给出 `template_application`：13 个模板部件、0 个改动 |
+| `edit_template_map_written` | 编辑态也写 `TEMPLATE_MAP.json`（`mode=inherited_from_starting_deck`） |
 | `restore_returns_original_hash` | 回退后的文件哈希必须等于那一版记录的哈希 |
 | `versions_distinct_hashes` | 每一版都必须真的不同，不能是同一文件记了两次 |
-| `slide_limit_respected` | `max_slides=5` 时页数不超过 5 |
-| `main_line_kept` | 裁剪后标题页与限制页仍在（角色按页身份保护） |
-| `diff_shows_change` | `DIFF.md` 不能写"改动 0 页"却交付了改过的稿 |
-| `cli_single_step_applied` + `cli_adds_version` | 单步命令确实改到页面，并新增一版 |
-| `xml_all_parses` | 包里每个 XML/rels 都可解析 |
-| `pkg_checks_clean` | 重开 deck 的结构校验 `errors=0` |
-| `figure_keeps_aspect` | 换图后宽高比保持（300×120 的图放进 16:9 图框后仍是 2.5） |
-| `figure_within_old_box` | 换图后不越出原图框 |
+| `tpl_parts_byte_identical` | 22 个模板部件，0 个被改写（模板态） |
+| `tpl_theme_inherited` | 交付包的 `theme1.xml` 里仍是模板的 Georgia / Source Han Serif |
+| `tpl_runs_do_not_pin_fonts` | 45 个 run，0 个写死字体名（字体只能来自主题） |
+| `tpl_page_audit_covers_all` | `PAGE_AUDIT.json` 的页数 = deck 页数（6 = 6） |
+| `tpl_no_blocking_checks` | 模板态 27/27，0 阻断 |
+| `tpl_routed_to_build` | 0 页模板走 `mode=build`，而不是"改了 0 页" |
 
-## 四、跑过的坑（都是真实修掉的，不是设想）
+## 六、跑过的坑（都是真实修掉的，不是设想）
 
 | 现象 | 原因 | 修法 |
 |---|---|---|
@@ -63,11 +103,17 @@
 | 压缩截出 "after 7 d of i…" | 按字符数硬截 | 截断退到词边界，去掉悬空虚词 |
 | 编辑层异常时 `result.json` 丢了契约字段 | 异常分支直接覆盖了基线结果 | 合并基线结果，补 `slide_count`/`limits`/`uncertainty` |
 | 伪造的 pptx 让整条流程抛栈 | `zipfile` 直接报错 | 基线先兜底，编辑层异常记 `failed` + 限制说明 |
+| **0 页模板被当成起始稿**，交付 0 页 | `find_deck` 只按扩展名找文件，没人问它有没有内容页 | `template_only()` 按页数与字数判定，路由到"按模板成稿" |
+| 模板态图片宽高比误报 | 起始稿本来就拉伸过图片，检查却算到本次编辑头上 | 只在"比起始稿更差"时判失败，并在 detail 里写出起始偏差 |
+| `tpaper` 第二轮跑出 7 页但 status=partial | 上一轮把 `deck.pptx` 写进了输入目录的子目录，被 `find_deck` 当成起始稿 | 测试目录隔离；`find_deck` 排除输出目录 |
 
-## 五、未覆盖（如实说明）
+## 七、未覆盖（如实说明）
 
 - **没有真实 LibreOffice**：本机无渲染器，所有案例的导出为 `unavailable`，
-  版式靠结构校验（`xml_well_formed`、`no_text_overflow` 建页态、`deck_opens`）。
+  版式靠结构校验（`xml_well_formed`、`deck_opens`、模板态 27 项）。
+  `preview_pages_match` / `export_fonts_recorded` 只在真渲染时追加，本机没有执行过。
   容器里若有 `office-renderer`，`export.py` 会走真实 `soffice --convert-to pdf`。
-- **没有与商用插件做同条件对照**：无法在同一容器复现，`SUBMISSION.md` 只主张可核验性改善。
-- **正式 3 个案例不可见**：本地用等价案例覆盖论文类/表格类/图片类/中文/坏输入五种形态。
+- **没有与商用插件做同条件对照**：无法在同一容器复现，`SUBMISSION.md` 只主张可核验性改善；
+  第四节的 A/B 是本机可复跑的内部对照，不是平台那份 base-agent 对照。
+- **正式 3 个案例不可见**：本地用等价案例覆盖论文类/表格类/图片类/中文/坏输入/模板六种形态。
+- `python-pptx` 未安装（`pip` 下载超时），未做"第二实现重开校验"，只用本包读取器 + XML 可解析性断言。

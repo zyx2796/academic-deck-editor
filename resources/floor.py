@@ -201,6 +201,18 @@ def write_docs(out_dir, case_id, title, texts, slides, rows):
     with open(os.path.join(out_dir, "SOURCE_MAP.json"), "w", encoding="utf-8") as handle:
         json.dump([{"path": name, "chars": len(body), "extractor": "text"}
                    for name, body in texts], handle, ensure_ascii=False, indent=2)
+    # the adaptation slots exist even when the baseline is what ran: a contract
+    # field that points at a file with the wrong shape is worse than an empty one
+    with open(os.path.join(out_dir, "TEMPLATE_MAP.json"), "w", encoding="utf-8") as handle:
+        json.dump({"mode": "baseline", "source_file": "",
+                   "note": "基线层未解析模板；引擎正常运行时本文件会记录母版/版式/主题来源。"},
+                  handle, ensure_ascii=False, indent=2)
+    with open(os.path.join(out_dir, "PAGE_AUDIT.json"), "w", encoding="utf-8") as handle:
+        json.dump({"pages": [], "note": "基线层不做逐页版式记录。"},
+                  handle, ensure_ascii=False, indent=2)
+    with open(os.path.join(out_dir, "FIT_LOG.md"), "w", encoding="utf-8") as handle:
+        handle.write("# 字号与适配日志（基线层）\n\n基线层不做文字度量与字号阶梯，"
+                     "页面按材料顺序整段放入。\n")
 
 
 LIMITS_TEXT = """# 本版限制
@@ -241,7 +253,23 @@ def main(argv=None):
     contract, declared_id = contract_of(args.input)
     if declared_id:
         case_id = declared_id
-    result = {key: "deck.pptx" for key in contract if "status" not in key.lower()}
+    def slot_for(key):
+        low = key.lower()
+        if "status" in low:
+            return None
+        if any(t in low for t in ("template", "master", "layout", "theme", "font")):
+            return "TEMPLATE_MAP.json"
+        if any(t in low for t in ("audit", "deviation", "per_page")):
+            return "PAGE_AUDIT.json"
+        if any(t in low for t in ("fit", "overflow")):
+            return "FIT_LOG.md"
+        return "deck.pptx"
+
+    result = {}
+    for key in contract:
+        slot = slot_for(key)
+        if slot:
+            result[key] = slot
     result.update({
         "case_id": case_id,
         "status": "partial",

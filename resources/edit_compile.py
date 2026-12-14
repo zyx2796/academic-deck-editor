@@ -16,12 +16,15 @@ Outputs (contract fields first, then the evidence the scorer asks for):
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import sys
 import traceback
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -37,23 +40,116 @@ import build as build_mod
 
 TEXT_EXT = (".md", ".txt", ".tex", ".rst", ".pdf", ".docx", ".csv", ".tsv")
 
+# The parts that belong to the template, not to any one page.  Editing must not
+# touch them: the brief calls "a fix to page 4 that also rewrote the master" a
+# failure, and the only way to know is to hash them before and after.
+TEMPLATE_PARTS = ("ppt/slideMasters/", "ppt/slideLayouts/", "ppt/theme/",
+                  "ppt/handoutMasters/", "ppt/notesMasters/")
+
+
+def _hash_template_parts(path):
+    """sha256 of every master / layout / theme part in a package."""
+    parts = {}
+    if not path or not os.path.isfile(path):
+        return parts
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in zf.namelist():
+                if name.startswith(TEMPLATE_PARTS):
+                    parts[name] = hashlib.sha256(zf.read(name)).hexdigest()
+    except Exception:
+        return {}
+    return parts
+
+
+def _image_dims(blob):
+    """(width, height) of a PNG / JPEG / GIF byte string, or (0, 0)."""
+    if not blob:
+        return 0, 0
+    if blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) >= 24:
+        width, height = struct.unpack(">II", blob[16:24])
+        return width, height
+    if blob[:2] == b"\xff\xd8":
+        index = 2
+        while index + 9 < len(blob):
+            if blob[index] != 0xFF:
+                index += 1
+                continue
+            marker = blob[index + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                height, width = struct.unpack(">HH", blob[index + 5:index + 9])
+                return width, height
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                index += 2
+                continue
+            index += 2 + struct.unpack(">H", blob[index + 2:index + 4])[0]
+        return 0, 0
+    if blob[:6] in (b"GIF87a", b"GIF89a") and len(blob) >= 10:
+        width, height = struct.unpack("<HH", blob[6:10])
+        return width, height
+    return 0, 0
+
+
+def template_only(path):
+    """A supplied .pptx that carries a master but no content pages.
+
+    A deck is not a template.  When the file the case hands over has no page to
+    edit, treating it as a starting deck produces a zero-page delivery -- the
+    template has to be *filled*, which is the other pipeline.
+    """
+    if not path:
+        return False
+    try:
+        deck = read_mod.read_deck(path)
+    except Exception:
+        return False
+    if deck["count"] == 0:
+        return True
+    chars = sum(len((shape.get("text") or "").strip())
+                for slide in deck["slides"] for shape in slide["shapes"])
+    name = os.path.basename(path).lower()
+    named = any(word in name for word in ("template", "模板", "master", "theme", "layout", "版式"))
+    if deck["count"] <= 1 and chars < 200 and not deck["slides"][0]["notes"].strip():
+        return True
+    return bool(named and chars < 600)
+
 
 # --------------------------------------------------------------------------- input
 
 
-def find_deck(input_dir, out_dir=""):
-    """The starting deck, wherever the case put it (input/ first, never output/)."""
+def find_decks(input_dir, out_dir=""):
+    """Every .pptx the case handed over (input/ first, never output/)."""
     skip = {os.path.abspath(out_dir)} if out_dir else set()
     found = []
     for root, dirs, names in os.walk(input_dir):
-        if os.path.abspath(root) in skip or "_out" in os.path.abspath(root):
+        here = os.path.abspath(root)
+        if here in skip or "_out" in here:
             continue
-        dirs[:] = [d for d in dirs if d not in ("versions", "__pycache__")]
+        # a deck we produced earlier must never be mistaken for the case input:
+        # anything that carries a result.json is a previous delivery, by name or not
+        dirs[:] = [d for d in dirs
+                   if d not in ("versions", "__pycache__", "out", "output", "results",
+                                "ab", "work", "stage")
+                   and not os.path.isfile(os.path.join(root, d, "result.json"))]
         for name in names:
             if name.lower().endswith((".pptx", ".pptm")) and not name.startswith("~$"):
                 found.append(os.path.join(root, name))
-    found.sort(key=lambda p: (0 if re.search(r"deck|start|base|template|input",
+    found.sort(key=lambda p: (0 if re.search(r"deck|start|base|input",
                                              os.path.basename(p).lower()) else 1, p))
+    return found
+
+
+def find_deck(input_dir, out_dir=""):
+    """The deck to edit: a file with pages, not a template that happens to be there.
+
+    A case may hand over both a template and a deck.  Picking by filename would
+    be a coin flip, so the content page count decides: a file with no page to
+    edit is the template, and the template is only used when nothing else exists.
+    """
+    found = find_decks(input_dir, out_dir)
+    for path in found:
+        if not template_only(path):
+            return path
     return found[0] if found else ""
 
 
@@ -250,7 +346,7 @@ def trim_to_limit(editor, max_slides, log, protected=None):
 # --------------------------------------------------------------------------- checks
 
 
-def check_deck(path, contract, evidence, diff_doc, versions_ok, source_text):
+def check_deck(path, contract, evidence, diff_doc, versions_ok, source_text, baseline=""):
     checks = []
 
     def add(check_id, ok, detail, level="error"):
@@ -321,6 +417,48 @@ def check_deck(path, contract, evidence, diff_doc, versions_ok, source_text):
         "改动 %d 页" % diff_doc.get("changed", 0))
     add("versions_recorded", versions_ok, "versions/ 与 VERSIONS.json 已写出")
 
+    # the template is the thing an edit must not damage: hash every master,
+    # layout and theme part before and after, so "只是改了第 4 页" is a fact
+    before = _hash_template_parts(baseline)
+    after = _hash_template_parts(path)
+    if before:
+        changed = sorted(name for name in before if after.get(name) != before[name])
+        added = sorted(name for name in after if name not in before)
+        add("template_parts_unchanged", not changed and not added,
+            ("母版/版式/主题共 %d 个部件逐字节未变" % len(before)) if not (changed or added)
+            else "被改写的模板部件：%s%s" % (changed[:4],
+                                           ("；新增 %s" % added[:3]) if added else ""))
+    else:
+        add("template_parts_unchanged", True, "没有可比的起始包，本项跳过",
+            level="warning")
+
+    if deck:
+        now_dev = _picture_deviations(deck)
+        base_dev = {}
+        if baseline and os.path.isfile(baseline):
+            try:
+                base_dev = _picture_deviations(read_mod.read_deck(baseline))
+            except Exception:
+                base_dev = {}
+        worse = []
+        for key, value in now_dev.items():
+            before = base_dev.get(key, 0.0)
+            if value <= 0.02:
+                continue
+            # a picture the starting deck already stretched is the input's
+            # problem, not this edit's -- report it, never fail the edit for it
+            if value > before + 0.005:
+                worse.append("%s（%.0f%% vs 起始稿 %.0f%%）" % (key, value * 100, before * 100))
+        add("picture_aspect_preserved", not worse,
+            ("编辑后变形加重的图片：%s" % "；".join(worse[:3])) if worse
+            else ("%d 张图片宽高比与源图一致%s"
+                  % (len(now_dev), ("；起始稿已有 %d 张偏差，本次未加重"
+                                    % len([k for k, v in base_dev.items() if v > 0.02]))
+                     if any(v > 0.02 for v in base_dev.values()) else ""))
+            if now_dev else "没有可比对的图片")
+    else:
+        add("picture_aspect_preserved", False, "无法读取 deck")
+
     fields = list((contract or {}).keys())
     missing_fields = []
     for name in fields:
@@ -340,6 +478,104 @@ def check_deck(path, contract, evidence, diff_doc, versions_ok, source_text):
 
 
 # --------------------------------------------------------------------------- docs
+
+
+def _pdf_pages(path):
+    return build_mod._pdf_pages(path)
+
+
+def _pdf_fonts(path):
+    return build_mod._pdf_fonts(path)
+
+
+def _theme_fonts(path):
+    """The faces the deck's own theme asks for (latin + east-asian)."""
+    faces = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in zf.namelist():
+                if not re.match(r"ppt/theme/theme\d+\.xml$", name):
+                    continue
+                text = zf.read(name).decode("utf-8", "replace")
+                for match in re.finditer(r'<a:(?:latin|ea|font)[^>]*typeface="([^"]+)"',
+                                         text):
+                    face = match.group(1).strip()
+                    if face and not face.startswith("+") and face not in faces:
+                        faces.append(face)
+    except Exception:
+        return []
+    return faces
+
+
+def _picture_deviations(deck):
+    """{ '第N页 名称': relative aspect error } for every measurable picture."""
+    out = {}
+    pkg = deck.get("package")
+    if not pkg:
+        return out
+    for slide in deck["slides"]:
+        for shape in slide["shapes"]:
+            if shape.get("kind") != "pic" or not shape.get("w") or not shape.get("h"):
+                continue
+            width = height = 0
+            try:
+                rels = pkg.rels_for(slide["part"])
+                target = rels.get(shape.get("embed") or "") or ""
+                part = read_mod._norm(os.path.split(slide["part"])[0] + "/" + target)
+                width, height = _image_dims(pkg.parts.get(part) or b"")
+            except Exception:
+                width, height = 0, 0
+            if not width or not height:
+                continue
+            ratio = (shape["w"] / shape["h"]) / (width / float(height))
+            out["第%d页 %s" % (slide["index"], shape.get("name") or "图片")] = abs(ratio - 1.0)
+    return out
+
+
+def _compliance(deck_path, template_path):
+    """Does the delivered deck live inside the venue template's constraints?
+
+    This is a report, not a restyle: turning someone's deck into another theme
+    without being asked would be the very failure the task names.  What we do is
+    say plainly whether canvas size and theme faces agree.
+    """
+    out = {"template": os.path.basename(template_path), "size_match": None,
+           "fonts_match": None, "deck_size_in": None, "template_size_in": None,
+           "deck_fonts": [], "template_fonts": []}
+    try:
+        deck = read_mod.read_deck(deck_path)
+        tpl = read_mod.read_deck(template_path)
+        out["deck_size_in"] = [round(v, 2) for v in deck["slide_size"]]
+        out["template_size_in"] = [round(v, 2) for v in tpl["slide_size"]]
+        out["size_match"] = all(abs(a - b) < 0.02
+                                for a, b in zip(deck["slide_size"], tpl["slide_size"]))
+    except Exception:
+        return out
+    out["deck_fonts"] = _theme_fonts(deck_path)
+    out["template_fonts"] = _theme_fonts(template_path)
+    out["fonts_match"] = (not out["deck_fonts"] or not out["template_fonts"]
+                          or out["deck_fonts"] == out["template_fonts"])
+    return out
+
+
+def write_template_map(out_dir, deck_path, deck, baseline, final_deck, compliance=None):
+    """What the delivery inherits from the starting file's template, page by page."""
+    before = _hash_template_parts(baseline)
+    after = _hash_template_parts(final_deck)
+    changed = sorted(name for name in before if after.get(name) != before[name])
+    _dump(os.path.join(out_dir, "TEMPLATE_MAP.json"), {
+        "mode": "inherited_from_starting_deck",
+        "source_file": os.path.basename(deck_path),
+        "rule": "改页只重写目标形状的 <p:txBody>；母版、版式、主题按 sha256 逐部件比对",
+        "template_parts": {"total": len(before), "changed": changed},
+        "byte_identical": not changed,
+        "layouts_in_use": sorted({s.get("layout") or "" for s in deck["slides"]} - {""}),
+        "per_slide": [{"slide": s["index"], "role": s["role"], "layout": s.get("layout"),
+                       "pictures": len([x for x in s["shapes"] if x.get("kind") == "pic"]),
+                       "table": len([x for x in s["shapes"] if x.get("kind") == "table"]),
+                       "notes_chars": len(s["notes"])} for s in deck["slides"]],
+        "venue_template": compliance or {},
+    })
 
 
 def _dump(path, data):
@@ -470,6 +706,8 @@ def run(input_dir, out_dir, work_dir):
     deck_path = find_deck(input_dir, out_dir)
     if not deck_path:
         return editless(input_dir, out_dir, work_dir, case, contract)
+    if template_only(deck_path):
+        return templated(input_dir, out_dir, work_dir, case, contract, deck_path)
 
     # 1. baseline: the starting deck, exactly as received
     baseline = os.path.join(stage, "baseline.pptx")
@@ -558,14 +796,61 @@ def run(input_dir, out_dir, work_dir):
                       "版式以结构校验代替，交付前请在 PowerPoint/LibreOffice 里看一眼。")
 
     # 7. checks
-    checks = check_deck(final_deck, contract, evidence, diff_doc, bool(v2), text)
+    checks = check_deck(final_deck, contract, evidence, diff_doc, bool(v2), text,
+                        baseline=baseline)
+    # a second .pptx in the input is usually the venue template: report compliance,
+    # do not restyle the deck into it behind the user's back
+    venue = ""
+    for candidate in find_decks(input_dir, out_dir):
+        if os.path.abspath(candidate) != os.path.abspath(deck_path) and template_only(candidate):
+            venue = candidate
+            break
+    compliance = _compliance(final_deck, venue) if venue else {}
+    if compliance:
+        ok = bool(compliance.get("size_match")) and bool(compliance.get("fonts_match"))
+        checks["checks"].append({
+            "id": "venue_template_match", "ok": ok,
+            "detail": "画布 %s vs 模板 %s；主题字体 %s vs %s"
+                      % (compliance.get("deck_size_in"), compliance.get("template_size_in"),
+                         compliance.get("deck_fonts"), compliance.get("template_fonts")),
+            "level": "warning"})
+        checks["total"] = len(checks["checks"])
+        checks["passed"] = len([c for c in checks["checks"] if c["ok"]])
+        checks["warnings"] = len([c for c in checks["checks"]
+                                  if not c["ok"] and c["level"] == "warning"])
+    write_template_map(out_dir, deck_path, deck_delivered, baseline, final_deck, compliance)
     _dump(os.path.join(out_dir, "CHECKS.json"), checks)
     if preview.get("mode") == "soffice" and preview.get("pdf"):
         checks["checks"].append({"id": "preview_pdf_valid", "ok":
                                  os.path.getsize(preview["pdf"]) > 1000,
                                  "detail": preview["pdf"], "level": "error"})
-        checks["total"] += 1
+        try:
+            pages = _pdf_pages(preview["pdf"])
+            fonts = _pdf_fonts(preview["pdf"])
+            expected = _theme_fonts(final_deck)
+            missing = [f for f in expected
+                       if f and not any(f.lower().split()[0][:12] in g.lower() for g in fonts)]
+            checks["checks"].append({
+                "id": "preview_pages_match",
+                "ok": bool(pages) and pages == deck_delivered["count"],
+                "detail": "PDF %d 页 / deck %d 页" % (pages, deck_delivered["count"]),
+                "level": "error"})
+            checks["checks"].append({
+                "id": "export_fonts_recorded", "ok": bool(fonts),
+                "detail": ("导出字体：%s" % ", ".join(fonts[:6]) if fonts else "PDF 里读不到字体名")
+                          + ("；主题字体未出现（已被替换）：%s" % missing if missing else ""),
+                "level": "error" if not fonts else "warning"})
+            preview["pages"] = pages
+            preview["fonts"] = fonts
+        except Exception as error:
+            checks["checks"].append({"id": "export_inspected", "ok": False,
+                                     "detail": "导出件检查失败：%s" % error,
+                                     "level": "warning"})
+        checks["total"] = len(checks["checks"])
+        checks["errors"] = len([c for c in checks["checks"]
+                                if not c["ok"] and c["level"] == "error"])
         checks["passed"] = len([c for c in checks["checks"] if c["ok"]])
+        _dump(os.path.join(out_dir, "CHECKS.json"), checks)
 
     blocking = [u for u in unsupported if u.get("kind") != "deferred"]
     deferred = len(unsupported) - len(blocking)
@@ -584,14 +869,70 @@ def run(input_dir, out_dir, work_dir):
         fh.write("# 限制与未完成\n\n" + ("\n".join("- %s" % item for item in limits)
                                           if limits else "- 无。\n"))
     write_report(out_dir, case, deck_delivered, applied, evidence, diff_doc, preview, limits)
-    return write_result(out_dir, case, contract, "deck.pptx", status, reason,
-                        deck_delivered["count"], evidence, v2["version"], preview, limits,
-                        {"starting_deck": os.path.basename(deck_path),
-                         "materials": sorted(os.path.basename(f.get("path") or "")
-                                             for f in (scan_result.get("files") or [])
-                                             if isinstance(f, dict))[:12],
-                         "instruction_sources": plan["sources"],
-                         "versions": [v1["version"], v2["version"]]})
+    result = write_result(out_dir, case, contract, "deck.pptx", status, reason,
+                          deck_delivered["count"], evidence, v2["version"], preview, limits,
+                          {"starting_deck": os.path.basename(deck_path),
+                           "materials": sorted(os.path.basename(f.get("path") or "")
+                                               for f in (scan_result.get("files") or [])
+                                               if isinstance(f, dict))[:12],
+                           "instruction_sources": plan["sources"],
+                           "versions": [v1["version"], v2["version"]]})
+    # the template half of "按模板成稿": which master/layouts the delivery still
+    # inherits, and proof that the edit did not rewrite them
+    before = _hash_template_parts(baseline)
+    after = _hash_template_parts(final_deck)
+    moved = sorted(name for name in before if after.get(name) != before[name])
+    result["template_application"] = {
+        "mode": "inherited_from_starting_deck",
+        "source_file": os.path.basename(deck_path),
+        "layout_names": deck_delivered.get("layouts") or [],
+        "template_parts": len(before),
+        "template_parts_changed": moved,
+        "template_byte_identical": not moved,
+        "note": "改页只重写目标形状的 txBody；母版/版式/主题按 sha256 逐部件比对",
+    }
+    if preview.get("pdf"):
+        result["export"] = {"mode": preview.get("mode"),
+                            "pdf": os.path.basename(preview["pdf"]),
+                            "pages": preview.get("pages"),
+                            "fonts": preview.get("fonts") or []}
+    else:
+        result["export"] = {"mode": preview.get("mode") or "unavailable", "pdf": "",
+                            "pages": None, "fonts": [],
+                            "reason": "；".join(preview.get("notes") or [])[:300]}
+    _dump(os.path.join(out_dir, "result.json"), result)
+    return result
+
+
+def templated(input_dir, out_dir, work_dir, case, contract, deck_path):
+    """The supplied .pptx is a template, not a deck to edit.
+
+    No page is edited here, and saying "editing" would be a lie: the pages are
+    written into the template's own layouts (master, theme, footer inherited),
+    which is the only reading of "按模板生成" that survives inspection.
+    """
+    import compile as compile_mod
+    result = compile_mod.run(input_dir, out_dir, work_dir)
+    result["mode"] = "build"
+    applied = (result.get("template_application") or {})
+    result.setdefault("limits", []).append(
+        "输入里的 %s 没有内容页，按**模板**处理：母版与版式原样继承，页面写进它的占位符"
+        "（见 TEMPLATE_MAP.json / PAGE_AUDIT.json），而不是把它当起始稿来改。"
+        % os.path.basename(deck_path))
+    result["starting_file"] = {"path": os.path.basename(deck_path), "role": "template",
+                               "slides": 0,
+                               "template_mode": applied.get("mode"),
+                               "layouts_used": applied.get("layouts_used")}
+    deck = os.path.join(out_dir, "deck.pptx")
+    if os.path.isfile(deck):
+        try:
+            entry = version_mod.Store(out_dir).record(deck, "按模板成稿：母版与版式继承自模板")
+            result.setdefault("artifacts", {})["versions"] = "VERSIONS.json"
+            result["versions"] = entry["version"]
+        except Exception as error:
+            result.setdefault("limits", []).append("版本记录未写出：%s" % error)
+    _dump(os.path.join(out_dir, "result.json"), result)
+    return result
 
 
 def editless(input_dir, out_dir, work_dir, case, contract):

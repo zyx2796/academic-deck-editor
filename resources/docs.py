@@ -179,3 +179,106 @@ def _role(role):
 def _clip(text, limit):
     text = str(text or "").replace("\n", " ").strip()
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def template_map(scan, filled, plan, out_dir):
+    """Where the deck's master, layouts and theme came from.
+
+    This is the file a reviewer opens first for this task: it names the template
+    file and its sha256, lists the layouts the template ships, and shows which
+    layout each page was placed in.  A deck that says "template applied" without
+    this record is asking to be taken on trust.
+    """
+    template = (scan.get("template") or {}).get("abs") or ""
+    if filled:
+        data = {
+            "mode": "supplied",
+            "template": filled.get("template"),
+            "source_file": template,
+            "layouts_used": filled.get("layout_used"),
+            "copied_parts": filled.get("copied_parts"),
+            "copied_digest": filled.get("copied_digest"),
+            "per_slide": [{"slide": a["slide"], "layout": a["layout"],
+                           "layout_part": a["layout_part"],
+                           "layout_type": a["layout_type"],
+                           "placeholders": a["placeholders"]}
+                          for a in filled.get("audit") or []],
+            "deviations": filled.get("deviations") or [],
+            "note": "母版/版式/主题按字节复制；每页通过 <p:sldLayout> 关系指向模板自己的版式；"
+                    "文字 run 不写字体名与色值，随主题 major/minor 与 schemeClr 继承。",
+        }
+    else:
+        from pptlib import tmpl
+        data = {"mode": "builtin",
+                "source_file": "",
+                "template": {"slide_size_in": list(tmpl.CANVAS_IN),
+                             "theme": {"major": tmpl.FONTS["latin"],
+                                       "minor": tmpl.FONTS["latin"],
+                                       "major_ea": tmpl.FONTS["ea"]},
+                             "layouts": [{"name": name} for name in ("title", "section",
+                                                                     "content", "statement")]},
+                "note": "输入未提供 .pptx 模板，使用 pptlib/ooxml.py 生成的母版与四个版式。"}
+    return write_json(os.path.join(out_dir, "TEMPLATE_MAP.json"), data)
+
+
+def page_audit(plan, checks, preview, filled, out_dir):
+    """One row per page: the layout it lives in, what was fitted, what deviated."""
+    audit = {a["slide"]: a for a in (filled or {}).get("audit") or []}
+    pages = []
+    for index, slide in enumerate(plan.get("slides") or [], 1):
+        entry = audit.get(index) or {}
+        pages.append({
+            "slide": index,
+            "role": slide.get("role"),
+            "claim": str(slide.get("title") or "").replace("**", "")[:120],
+            "layout": entry.get("layout") or slide.get("layout"),
+            "placeholders": entry.get("placeholders") or [],
+            "figure": (slide.get("figure") or {}).get("media"),
+            "notes_chars": entry.get("notes_chars") or len(slide.get("notes") or ""),
+            "deviations": entry.get("deviations") or [],
+        })
+    failing = [c["id"] for c in checks.get("checks") or []
+               if not c.get("ok") and c.get("level") == "error"]
+    return write_json(os.path.join(out_dir, "PAGE_AUDIT.json"), {
+        "pages": pages,
+        "checks": {"passed": checks.get("passed"), "total": checks.get("total"),
+                   "blocking": failing},
+        "render": {"mode": preview.get("mode"), "pdf": preview.get("pdf")},
+        "note": "逐页记录所用版式、占位符与字号；deviations 里的每一条都能在 "
+                "CHANGE_LOG.md 找到对应的取舍。",
+    })
+
+
+def fit_log(plan, filled, out_dir):
+    """The typographic ladder, page by page, as a table a human can scan."""
+    lines = ["# 字号与适配日志", "",
+             "每一页的字号不是拍出来的：先按模板占位符的真实尺寸量文字，"
+             "放不下就沿 1pt 阶梯下调，到 14pt 仍放不下就把要点移出页面（保留在证据映射里）。", "",
+             "| 页 | 版式 | 标题字号 | 正文字号 | 要点（放入/原文） | 图片适配 | 偏差 |",
+             "|---|---|---|---|---|---|---|"]
+    audit = {a["slide"]: a for a in (filled or {}).get("audit") or []}
+    for index, slide in enumerate(plan.get("slides") or [], 1):
+        entry = audit.get(index) or {}
+        title_size = body_size = "-"
+        kept = total = "-"
+        fit = "-"
+        for ph in entry.get("placeholders") or []:
+            if ph.get("role") == "title":
+                title_size = "%.0fpt" % ph.get("size_pt", 0)
+            elif ph.get("role") == "body":
+                body_size = "%.0fpt" % ph.get("size_pt", 0)
+                kept = "%d/%d" % (ph.get("bullets_out", 0), ph.get("bullets_in", 0))
+            elif ph.get("role") == "figure":
+                fit = "%s @ %s" % (ph.get("aspect_ratio"), ph.get("pixels"))
+        dev = "；".join(entry.get("deviations") or []) or "—"
+        lines.append("| %d | %s | %s | %s | %s | %s | %s |"
+                     % (index, entry.get("layout") or slide.get("layout") or "-",
+                        title_size, body_size, kept, fit, dev))
+    from pptlib import tmpl as _tmpl
+    lines += ["", "字号阶梯（内置模板，模板输入时以模板占位符为准）：", "",
+              "| 层级 | 字号 | 用途 |", "|---|---|---|"]
+    for name, size in (("标题", _tmpl.TYPE["title"]), ("小节", _tmpl.TYPE["h1"]),
+                       ("正文", _tmpl.TYPE["body"]), ("正文下限", _tmpl.TYPE["body_min"]),
+                       ("图注", _tmpl.TYPE["caption"]), ("页脚", _tmpl.TYPE["footer"])):
+        lines.append("| %s | %dpt | — |" % (name, size))
+    return write_text(os.path.join(out_dir, "FIT_LOG.md"), "\n".join(lines) + "\n")

@@ -39,6 +39,9 @@ SERIES = {
     "limits": "LIMITS.md",
     "change": "CHANGE_LOG.md",
     "source": "SOURCE_MAP.json",
+    "template": "TEMPLATE_MAP.json",
+    "audit": "PAGE_AUDIT.json",
+    "fit": "FIT_LOG.md",
 }
 CORE = ("deck", "plan", "evidence")
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
@@ -169,6 +172,17 @@ def gate(slot, path, facts):
             head = handle.read(120).lstrip()
         return (head.startswith("#") and size_of(path) > 120,
                 "%d 字节" % size_of(path))
+    if slot == "template":
+        payload = load(path, {})
+        mode = payload.get("mode") or ""
+        return bool(mode), "mode=%s" % mode
+    if slot == "audit":
+        pages = load(path, {}).get("pages") or []
+        return (len(pages) >= slides, "%d 页审计 / deck %d 页" % (len(pages), slides))
+    if slot == "fit":
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            head = handle.read(80).lstrip()
+        return (head.startswith("#") and size_of(path) > 120, "%d 字节" % size_of(path))
     if slot == "source":
         payload = load(path, [])
         return bool(payload) or size_of(path) > 40, "%d 条来源" % len(payload or [])
